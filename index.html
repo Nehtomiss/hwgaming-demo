@@ -1546,10 +1546,18 @@ body[data-screen="tower"]::before{background:radial-gradient(1100px 600px at 80%
 </div>
 
 <script>
-/* HW GAMING — synth sounds (WebAudio, soft tones, no assets) */
+/* HW GAMING — SFX: сочные «казино»-звуки (WebAudio, процедурно, без файлов).
+   Полная замена js/audio.js: window.HWSound с теми же методами и сигнатурами. */
 (function () {
-  let ctx = null, master = null, muted = true;
-  const VOL = 0.5;
+  const NOTE = { C: 0, 'C#': 1, D: 2, 'D#': 3, E: 4, F: 5, 'F#': 6, G: 7, 'G#': 8, A: 9, 'A#': 10, B: 11 };
+  function hz(n) {
+    if (typeof n === 'number') return n;
+    const m = /^([A-G]#?)(-?\d)$/.exec(n);
+    return m ? 440 * Math.pow(2, ((NOTE[m[1]] + (parseInt(m[2], 10) + 1) * 12) - 69) / 12) : 440;
+  }
+  let ctx = null, master = null, revIn = null, muted = true, tickN = 0;
+  const VOL = 0.58;
+
   function ac() {
     if (!ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
@@ -1557,73 +1565,270 @@ body[data-screen="tower"]::before{background:radial-gradient(1100px 600px at 80%
       ctx = new AC();
       master = ctx.createGain(); master.gain.value = VOL;
       const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -20; comp.knee.value = 20; comp.ratio.value = 4; comp.attack.value = 0.005; comp.release.value = 0.2;
+      comp.threshold.value = -16; comp.knee.value = 16; comp.ratio.value = 3; comp.attack.value = 0.003; comp.release.value = 0.2;
       master.connect(comp); comp.connect(ctx.destination);
+      // маленький «зал» для джинглов: короткий шумовой импульс ~0.9 с
+      const sr = ctx.sampleRate || 44100, len = Math.floor(sr * 0.9), ir = ctx.createBuffer(2, len, sr);
+      for (let ch = 0; ch < 2; ch++) {
+        const d = ir.getChannelData(ch);
+        for (let i = 0; i < len; i++) { const x = i / len; d[i] = (Math.random() * 2 - 1) * Math.pow(1 - x, 3.5) * (i < 40 ? i / 40 : 1); }
+      }
+      const conv = ctx.createConvolver(); conv.buffer = ir;
+      revIn = ctx.createGain(); revIn.gain.value = 0.32; revIn.connect(conv);
+      const wet = ctx.createGain(); wet.gain.value = 0.3; conv.connect(wet); wet.connect(master);
     }
     if (ctx.state === 'suspended') ctx.resume();
     return ctx;
   }
-  function tone(freq, dur, type, vol, slideTo, delay) {
+  function out(node, rev) {
+    node.connect(master);
+    if (rev && revIn) { const s = ctx.createGain(); s.gain.value = rev; node.connect(s); s.connect(revIn); }
+  }
+
+  // Универсальный тон: {t, freq, dur, type, v, a, to, slide, lp, lpTo, q, rev, detune, hold}
+  function tone(o) {
     if (muted) return;
     const c = ac(); if (!c) return;
-    const t = c.currentTime + (delay || 0);
-    const o = c.createOscillator(), g = c.createGain();
-    o.type = type || 'sine';
-    o.frequency.setValueAtTime(freq, t);
-    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    const t = c.currentTime + (o.t || 0), dur = o.dur == null ? 0.15 : o.dur, f = hz(o.freq);
+    const a = o.a == null ? 0.006 : o.a, v = Math.max(0.0002, o.v == null ? 0.05 : o.v);
+    const g = c.createGain();
+    g.gain.value = 0;
     g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol || 0.05), t + 0.014);
+    g.gain.exponentialRampToValueAtTime(v, t + a);
+    if (o.hold) g.gain.setValueAtTime(v, t + a + o.hold);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(g); g.connect(master);
-    o.start(t); o.stop(t + dur + 0.04);
+    let node = g;
+    if (o.lp) {
+      const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.setValueAtTime(o.lp, t);
+      if (o.lpTo) lp.frequency.exponentialRampToValueAtTime(Math.max(80, o.lpTo), t + dur);
+      lp.Q.value = o.q == null ? 0.8 : o.q;
+      g.connect(lp); node = lp;
+    }
+    out(node, o.rev == null ? 0 : o.rev);
+    const osc = c.createOscillator(); osc.type = o.type || 'sine'; osc.frequency.setValueAtTime(f, t);
+    if (o.to) osc.frequency.exponentialRampToValueAtTime(o.to, t + (o.slide || dur));
+    if (o.detune) osc.detune.value = o.detune;
+    osc.connect(g); osc.start(t); osc.stop(t + dur + 0.05);
   }
-  function noise(dur, vol, freq, q) {
+
+  // Шум: {t, dur, v, freq, freqTo, q, type, decay, rev, att}
+  function noise(o) {
     if (muted) return;
     const c = ac(); if (!c) return;
+    const t = c.currentTime + (o.t || 0), dur = o.dur == null ? 0.05 : o.dur, v = o.v == null ? 0.03 : o.v;
     const len = Math.max(1, Math.floor(c.sampleRate * dur));
-    const buf = c.createBuffer(1, len, c.sampleRate);
-    const d = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 1.6);
+    const buf = c.createBuffer(1, len, c.sampleRate); const d = buf.getChannelData(0);
+    const att = o.att ? Math.max(1, Math.min(len, Math.floor(c.sampleRate * o.att))) : 0;
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, o.decay == null ? 1.6 : o.decay) * (i < att ? i / att : 1);
     const src = c.createBufferSource(); src.buffer = buf;
-    const f = c.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq || 1200; f.Q.value = q || 0.9;
-    const g = c.createGain(); g.gain.value = vol || 0.04;
-    src.connect(f); f.connect(g); g.connect(master); src.start();
+    const f = c.createBiquadFilter(); f.type = o.type || 'bandpass'; f.frequency.setValueAtTime(o.freq || 1800, t);
+    if (o.freqTo) f.frequency.exponentialRampToValueAtTime(o.freqTo, t + dur);
+    f.Q.value = o.q == null ? 0.9 : o.q;
+    const g = c.createGain(); g.gain.value = v;
+    src.connect(f); f.connect(g); out(g, o.rev == null ? 0.1 : o.rev); src.start(t);
   }
+
+  // «Колокольчик»: основной тон + октавный обертон + негармоническая искра 2.76× + «стеклянная» квинта 1.5× (обертоны — только если ≤ 4.9 кГц)
+  function bell(freq, t, dur, v, rev) {
+    const r = rev == null ? 0.3 : rev;
+    tone({ t, freq, dur, type: 'sine', v, a: 0.004, rev: r });
+    if (freq * 2.01 <= 4900) tone({ t, freq: freq * 2.01, dur: dur * 0.55, type: 'sine', v: v * 0.3, a: 0.003, rev: r });
+    if (freq * 2.76 <= 4900) tone({ t, freq: freq * 2.76, dur: dur * 0.26, type: 'sine', v: v * 0.13, a: 0.002, rev: r * 0.8 });
+    if (dur >= 0.25 && freq * 1.5 <= 4900) tone({ t, freq: freq * 1.5, dur: dur * 0.45, type: 'sine', v: v * 0.09, a: 0.003, rev: r });
+  }
+
+  // Восходящее арпеджио: triangle с lp-свипом (яркая атака → мягкий хвост) + тихая октава sine; акценты на первой и последней ноте
+  function arp(notes, t, step, dur, v, rev) {
+    const last = notes.length - 1;
+    notes.forEach((n, i) => {
+      const f = hz(n), tt = t + i * step, acc = i === last ? 1.08 : (i === 0 ? 1.04 : 1), vv = v * acc, dd = i === last ? dur * 1.08 : dur;
+      tone({ t: tt, freq: f, dur: dd, type: 'triangle', v: vv, a: 0.005, lp: 4800, lpTo: 2400, rev: rev == null ? 0.3 : rev });
+      tone({ t: tt, freq: f * 2, dur: dd * 0.6, type: 'sine', v: vv * 0.3, a: 0.004, rev: rev == null ? 0.3 : rev });
+    });
+  }
+
+  // Аккорд-«стаб»: мягкий triangle с lp-свипом 4000→2000; верхняя нота чуть громче (мелодический акцент)
+  function chord(notes, t, dur, v, rev) {
+    const last = notes.length - 1;
+    notes.forEach((n, i) => tone({ t, freq: n, dur, type: 'triangle', v: v * (i === last ? 1.15 : 1), a: 0.007, lp: 4000, lpTo: 2000, rev: rev == null ? 0.3 : rev }));
+  }
+
   window.HWSound = {
     setMuted(m) { muted = !!m; },
     isMuted() { return muted; },
-    click() { tone(540, 0.05, 'triangle', 0.05, 440); },
-    chip() { tone(760, 0.05, 'triangle', 0.05, 660); noise(0.035, 0.022, 2000); },
-    spin() { noise(0.3, 0.03, 420, 0.7); tone(120, 0.3, 'sine', 0.035, 80); },
-    reelStop(i) { tone(250 + i * 28, 0.07, 'triangle', 0.06, 190); noise(0.03, 0.025, 1100); },
-    card() { noise(0.07, 0.05, 1600); tone(380, 0.05, 'sine', 0.03, 330); },
+
+    click() {
+      // мягкий «поп»: triangle 640→530 Гц, 52 мс + тихое тело октавой ниже + едва слышный щелчок
+      tone({ freq: 640, to: 530, slide: 0.045, dur: 0.052, type: 'triangle', v: 0.055, a: 0.0025, lp: 2800 });
+      tone({ freq: 320, to: 265, slide: 0.045, dur: 0.045, type: 'sine', v: 0.02, a: 0.003 });
+      noise({ dur: 0.01, v: 0.016, freq: 3200, q: 1.1, type: 'highpass', rev: 0 });
+    },
+
+    chip() {
+      // «клик» фишки: мягкий «ток» о сукно + короткий металлический шум + двойной звон (F#6 → B6) и тонкая искра D7
+      tone({ freq: 300, to: 190, slide: 0.03, dur: 0.035, type: 'triangle', v: 0.02, lp: 900, rev: 0 });
+      noise({ dur: 0.02, v: 0.034, freq: 2600, q: 1.4, decay: 1.2, rev: 0 });
+      bell(1480, 0, 0.09, 0.042, 0.15);
+      bell(1976, 0.026, 0.12, 0.038, 0.18);
+      tone({ t: 0.05, freq: 2349, dur: 0.09, type: 'sine', v: 0.022, rev: 0.2 });
+    },
+
+    spin() {
+      // «вжух»: шумовой свип вверх + мягкий тон вниз (тело) и тихий тон вверх (азарт)
+      noise({ dur: 0.32, v: 0.042, freq: 500, freqTo: 1350, q: 0.8, decay: 1.1, att: 0.02, rev: 0.08 });
+      noise({ dur: 0.28, v: 0.02, freq: 1900, freqTo: 900, q: 1.0, decay: 1.4, rev: 0.08 });
+      tone({ freq: 220, to: 105, dur: 0.3, type: 'sine', v: 0.03, a: 0.02 });
+      tone({ freq: 160, to: 260, slide: 0.26, dur: 0.28, type: 'triangle', v: 0.024, a: 0.03, lp: 1200, rev: 0.06 });
+      // «трещотка» барабанов: короткие щелчки, ускоряющиеся к концу
+      [0.02, 0.085, 0.14, 0.19, 0.235, 0.275].forEach((t, i) => noise({ t, dur: 0.018, v: 0.02 + i * 0.002, freq: 1500 + i * 90, q: 1.5, decay: 1.2, rev: 0.04 }));
+    },
+
+    reelStop(i) {
+      const n = Number(i) || 0, k = Math.abs(n | 0) % 6, f = 250 + k * 26, odd = (n | 0) % 2 !== 0;
+      // «тук»: низкий удар + короткий «клац» сверху; высота чуть растёт с номером барабана, чётные/нечётные чуть различаются
+      tone({ freq: f, to: f * 0.62, slide: 0.06, dur: 0.085, type: 'triangle', v: 0.062, a: 0.003, lp: 2200 });
+      tone({ freq: f * 0.45, to: f * 0.3, slide: 0.06, dur: 0.075, type: 'sine', v: 0.042, a: 0.003 });
+      noise({ dur: 0.028, v: 0.032, freq: 1200 + k * 140, q: 0.9, decay: 1.5, rev: 0 });
+      noise({ dur: 0.016, v: odd ? 0.024 : 0.02, freq: 2300 + k * 110, q: 1.6, decay: 1.2, rev: 0.04 });
+    },
+
+    card() {
+      // «шшух» карты: мягкая атака 15 мс, bandpass 1600→2500, 85 мс + воздушный слой сверху + тихий тон бумаги + «флик» уголка в конце
+      noise({ dur: 0.085, v: 0.05, freq: 1600, freqTo: 2500, q: 1.1, decay: 1.2, att: 0.015, rev: 0.06 });
+      noise({ dur: 0.06, v: 0.014, freq: 2600, type: 'highpass', decay: 1.6, att: 0.02, rev: 0 });
+      noise({ t: 0.062, dur: 0.02, v: 0.022, freq: 2300, freqTo: 2800, q: 1.6, decay: 1.3, rev: 0.03 });
+      tone({ freq: 420, to: 350, slide: 0.05, dur: 0.05, type: 'sine', v: 0.02 });
+    },
+
     win(small) {
-      const base = small ? 587.33 : 523.25;
-      [1, 1.25, 1.5, 2].forEach((m, i) => tone(base * m, 0.2, 'triangle', 0.06, null, i * 0.075));
+      if (small) {
+        // малый выигрыш: короткое звонкое арпеджио E5-G5-C6-E6 + «монетка» сверху
+        const notes = ['E5', 'G5', 'C6', 'E6'], step = 0.06;
+        arp(notes, 0, step, 0.22, 0.052, 0.28);
+        const et = (notes.length - 1) * step;
+        bell(hz('E6'), et + 0.015, 0.34, 0.042, 0.35);
+        bell(hz('C7'), et + 0.035, 0.22, 0.026, 0.35);
+        // «монетки» E7 → G7 — короткий звонкий акцент в конце
+        tone({ t: et + 0.06, freq: 2637, dur: 0.12, type: 'sine', v: 0.02, rev: 0.3 });
+        tone({ t: et + 0.1, freq: 3136, dur: 0.14, type: 'sine', v: 0.018, rev: 0.3 });
+        noise({ t: et + 0.02, dur: 0.26, v: 0.013, freq: 3000, freqTo: 4200, q: 1.2, decay: 1.2, rev: 0.2 });
+        return;
+      }
+      // большой выигрыш: F-мажор вверх на две октавы, аккорд, вторая волна колокольчиков
+      const notes = ['F5', 'A5', 'C6', 'F6', 'A6', 'C7'], step = 0.06;
+      arp(notes, 0, step, 0.26, 0.054, 0.3);
+      const et = (notes.length - 1) * step;
+      chord(['F5', 'A5', 'C6'], et + 0.02, 0.42, 0.028, 0.35);
+      tone({ t: et + 0.02, freq: hz('F4'), dur: 0.4, type: 'sine', v: 0.04, a: 0.008, rev: 0.2 });
+      bell(hz('F6'), et + 0.02, 0.28, 0.038, 0.35);
+      bell(hz('A6'), et + 0.1, 0.28, 0.038, 0.35);
+      bell(hz('C7'), et + 0.18, 0.34, 0.042, 0.38);
+      noise({ t: et + 0.02, dur: 0.4, v: 0.014, freq: 3000, freqTo: 4200, q: 1.2, decay: 1.2, rev: 0.2 });
     },
+
     bigWin() {
-      [1, 1.25, 1.5, 2, 2.5, 3].forEach((m, i) => tone(392 * m, 0.3, 'triangle', 0.06, null, i * 0.09));
+      const notes = ['C5', 'E5', 'G5', 'C6', 'E6', 'G6', 'C7'];
+      // «та-да» на старте (с верхней C6 — ярче), затем восходящее арпеджио на две октавы
+      chord(['C5', 'E5', 'G5', 'C6'], 0, 0.1, 0.03, 0.25);
+      arp(notes, 0.02, 0.065, 0.24, 0.052, 0.3);
+      const et = 0.02 + (notes.length - 1) * 0.065;
+      chord(['C5', 'E5', 'G5', 'C6'], et + 0.01, 0.55, 0.032, 0.35);
+      tone({ t: et + 0.01, freq: hz('C4'), dur: 0.55, type: 'sine', v: 0.045, a: 0.01, rev: 0.2 });
+      bell(hz('E6'), et + 0.04, 0.36, 0.038, 0.35);
+      bell(hz('G6'), et + 0.15, 0.36, 0.038, 0.35);
+      bell(hz('C7'), et + 0.26, 0.44, 0.042, 0.4);
+      // каскад «монеток» в хвосте: E7 → G7 → E7, затухающий
+      [2637, 3136, 2637].forEach((f, i) => tone({ t: et + 0.4 + i * 0.075, freq: f, dur: 0.15 - i * 0.02, type: 'sine', v: 0.022 - i * 0.003, rev: 0.35 }));
+      noise({ t: et, dur: 0.5, v: 0.018, freq: 3000, freqTo: 4300, q: 1.2, decay: 1.2, rev: 0.25 });
     },
-    lose() { tone(230, 0.24, 'sine', 0.05, 150); },
-    tick() { tone(880, 0.022, 'sine', 0.022); },
-    crash() { tone(260, 0.42, 'sine', 0.06, 70); noise(0.38, 0.05, 420, 0.6); },
-    cash() { [784, 988, 1175].forEach((f, i) => tone(f, 0.15, 'triangle', 0.055, null, i * 0.055)); },
+
     jackpot(level) {
-      const base = level >= 2 ? 523.25 : 440;
-      [1, 1.25, 1.5, 2, 2.5, 3, 4].forEach((m, i) => tone(base * m, 0.36, 'triangle', 0.055, null, i * 0.085));
-      [0.16, 0.26].forEach((t) => tone(base * 1.5, 0.45, 'sine', 0.03, base * 2.5, t));
-      noise(0.4, 0.025, 2600);
+      const hi = Number(level) >= 2;
+      // C-мажор для уровня 1, D-мажор (на тон выше) + вторая волна для уровня 2
+      const N = hi
+        ? { p1: 'A4', ch1: ['D5', 'F#5', 'A5'], p2: 'A5', fin: ['D5', 'F#5', 'A5', 'D6'], root: 'D4', bells: ['F#6', 'A6', 'D7', 'A6', 'D7', 'F#7'], finCh: ['D6', 'F#6', 'A6'], top: 'D7' }
+        : { p1: 'G4', ch1: ['C5', 'E5', 'G5'], p2: 'G5', fin: ['C5', 'E5', 'G5', 'C6'], root: 'C4', bells: ['E6', 'G6', 'C7', 'G6', 'C7', 'E7'], finCh: null, top: null };
+      // фанфарный ритм: «па-па-па» (три коротких) → аккорд, затем выше → финальный аккорд
+      [0, 0.09, 0.18].forEach((t) => tone({ t, freq: N.p1, dur: 0.09, type: 'triangle', v: 0.052, lp: 3600, rev: 0.22 }));
+      chord(N.ch1, 0.27, 0.2, 0.036, 0.3);
+      [0.5, 0.59, 0.68].forEach((t) => tone({ t, freq: N.p2, dur: 0.09, type: 'triangle', v: 0.052, lp: 4200, rev: 0.22 }));
+      const tF = 0.77;
+      // лёгкий шумовой «вздох»-свелл перед финальным аккордом
+      noise({ t: tF - 0.24, dur: 0.24, v: hi ? 0.024 : 0.02, freq: 1000, freqTo: 3600, q: 1.0, decay: 0.5, att: 0.21, rev: 0.15 });
+      chord(N.fin, tF, hi ? 0.9 : 0.8, 0.033, 0.35);
+      // тихая октава сверху у финального аккорда — «сияние» фанфары
+      N.fin.forEach((n) => tone({ t: tF + 0.01, freq: hz(n) * 2, dur: (hi ? 0.9 : 0.8) * 0.7, type: 'sine', v: 0.013, a: 0.008, rev: 0.4 }));
+      tone({ t: tF, freq: hz(N.root), dur: hi ? 0.85 : 0.75, type: 'sine', v: 0.045, a: 0.01, rev: 0.2 });
+      const bStep = hi ? 0.11 : 0.12;
+      N.bells.forEach((n, i) => bell(hz(n), tF + 0.07 + i * bStep, 0.48, 0.036, 0.4));
+      noise({ t: tF, dur: hi ? 0.85 : 0.7, v: 0.02, freq: 2600, freqTo: 4200, q: 1.2, decay: 1.2, rev: 0.25 });
+      if (hi) {
+        const t2 = tF + 0.07 + 5 * bStep + 0.06;
+        // свип-«рисер» перед второй волной
+        noise({ t: t2 - 0.3, dur: 0.3, v: 0.028, freq: 900, freqTo: 3400, q: 1.0, decay: 0.5, att: 0.27, rev: 0.15 });
+        chord(N.finCh, t2, 0.7, 0.03, 0.4);
+        bell(hz(N.top), t2 + 0.02, 0.6, 0.04, 0.4);
+        noise({ t: t2 - 0.1, dur: 0.6, v: 0.015, freq: 3200, freqTo: 4600, q: 1.3, decay: 1.2, rev: 0.25 });
+      }
+    },
+
+    lose() {
+      // мягкое «увы»: два тона вниз (E4 → D4 → B3) с прикрытым фильтром, без драмы
+      tone({ freq: 330, to: 294, slide: 0.16, dur: 0.17, type: 'triangle', v: 0.042, lp: 1600, lpTo: 1000, rev: 0.12 });
+      tone({ t: 0.12, freq: 294, to: 247, slide: 0.22, dur: 0.26, type: 'triangle', v: 0.04, lp: 1400, lpTo: 800, rev: 0.14 });
+      tone({ t: 0.12, freq: 147, to: 124, slide: 0.22, dur: 0.26, type: 'sine', v: 0.028, rev: 0.1 });
+    },
+
+    tick() {
+      // очень короткий тихий тик счётчика (звучит часто — plinko каждые 38 мс, рулетка/краш на каждом сегменте):
+      // sine 1120/1180 Гц с лёгким чередованием высоты, 26 мс + едва заметный обертон 2×
+      const f = (tickN++ % 2) ? 1180 : 1120;
+      tone({ freq: f, dur: 0.026, type: 'sine', v: 0.03, a: 0.0018 });
+      tone({ freq: f * 2, dur: 0.016, type: 'sine', v: 0.007, a: 0.0015 });
+    },
+
+    crash() {
+      // «бум»: быстрый удар + низкий тон + грохот-хвост
+      tone({ freq: 190, to: 55, slide: 0.09, dur: 0.12, type: 'sine', v: 0.06, a: 0.002 });
+      tone({ freq: 120, to: 42, slide: 0.4, dur: 0.52, type: 'sine', v: 0.075, a: 0.005 });
+      tone({ freq: 85, to: 40, slide: 0.38, dur: 0.46, type: 'triangle', v: 0.045, a: 0.008, lp: 800 });
+      noise({ dur: 0.16, v: 0.036, freq: 1700, freqTo: 700, q: 0.7, decay: 1.5, rev: 0.1 });
+      noise({ dur: 0.5, v: 0.05, freq: 800, freqTo: 260, type: 'lowpass', q: 0.8, decay: 1.8, att: 0.006, rev: 0.15 });
+      noise({ dur: 0.55, v: 0.03, freq: 300, freqTo: 130, type: 'lowpass', q: 0.7, decay: 1.3, att: 0.03, rev: 0.1 });
+    },
+
+    cash() {
+      // «ка»: металлический щелчок ящика кассы
+      noise({ dur: 0.05, v: 0.04, freq: 3200, freqTo: 2300, q: 1.5, decay: 1.2, rev: 0.06 });
+      tone({ freq: 720, to: 480, slide: 0.05, dur: 0.06, type: 'triangle', v: 0.032, lp: 2000, rev: 0.05 });
+      // «чинг»: звонкие тона вверх (F#6 → C7 → E7) — тот же «монетный» колокольчик F#6, что и в chip, с биениями и искрой G7
+      bell(1480, 0.04, 0.18, 0.04, 0.25);
+      tone({ t: 0.07, freq: 2093, dur: 0.22, type: 'triangle', v: 0.045, rev: 0.3 });
+      tone({ t: 0.11, freq: 2637, dur: 0.34, type: 'sine', v: 0.04, rev: 0.3 });
+      tone({ t: 0.11, freq: 2644, dur: 0.34, type: 'sine', v: 0.028, rev: 0.3 });
+      tone({ t: 0.11, freq: 3136, dur: 0.24, type: 'sine', v: 0.022, rev: 0.3 });
     }
   };
 })();
 
 </script>
 <script>
-/* HW GAMING — procedural music (WebAudio, bright casino lounge): sine/triangle + lowpass, reverb, compressor */
+/* HW GAMING — music kit: WebAudio instruments, scheduler and HWMusic API.
+   Треки лежат в music_tracks.js (window.HWMusicTracks.<name> = { bpm, spb, len, play(s, t, barIdx) }).
+   Все инструменты — window.HWMusicKit (K). Без внешних файлов, работает офлайн. */
 (function () {
   const NOTE = { C: 0, 'C#': 1, D: 2, 'D#': 3, E: 4, F: 5, 'F#': 6, G: 7, 'G#': 8, A: 9, 'A#': 10, B: 11 };
-  function hz(n) { const m = /^([A-G]#?)(-?\d)$/.exec(n); return 440 * Math.pow(2, ((NOTE[m[1]] + (parseInt(m[2], 10) + 1) * 12) - 69) / 12); }
-  function up(n, o) { const m = /^([A-G]#?)(-?\d)$/.exec(n); return m[1] + (parseInt(m[2], 10) + o); }
+  function noteHz(n) {
+    if (typeof n === 'number') return n;
+    const m = /^([A-G]#?)(-?\d)$/.exec(n);
+    if (!m) return 440;
+    return 440 * Math.pow(2, ((NOTE[m[1]] + (parseInt(m[2], 10) + 1) * 12) - 69) / 12);
+  }
+  function up(n, o) {
+    if (typeof n === 'number') return n * Math.pow(2, o);
+    const m = /^([A-G]#?)(-?\d)$/.exec(n);
+    return m ? m[1] + (parseInt(m[2], 10) + o) : n;
+  }
   const VOL = 0.6;
   let ctx = null, master = null, revIn = null, timer = null, cur = null, curName = null, step = 0, nextT = 0;
   let muted = true, started = false;
@@ -1635,229 +1840,144 @@ body[data-screen="tower"]::before{background:radial-gradient(1100px 600px at 80%
       ctx = new AC();
       master = ctx.createGain(); master.gain.value = 0.0001;
       const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -18; comp.knee.value = 18; comp.ratio.value = 3; comp.attack.value = 0.01; comp.release.value = 0.25;
+      comp.threshold.value = -16; comp.knee.value = 16; comp.ratio.value = 3; comp.attack.value = 0.008; comp.release.value = 0.22;
       master.connect(comp); comp.connect(ctx.destination);
-      // мягкий реверб: сгенерированный шумовой импульс ~1.8 с (лёгкий зал, не «пещера»)
-      const len = Math.floor(ctx.sampleRate * 1.8), ir = ctx.createBuffer(2, len, ctx.sampleRate);
+      // лёгкий зал: сгенерированный шумовой импульс ~1.6 с
+      const len = Math.floor(ctx.sampleRate * 1.6), ir = ctx.createBuffer(2, len, ctx.sampleRate);
       for (let ch = 0; ch < 2; ch++) {
         const d = ir.getChannelData(ch);
         for (let i = 0; i < len; i++) { const x = i / len; d[i] = (Math.random() * 2 - 1) * Math.pow(1 - x, 3.2) * (i < 60 ? i / 60 : 1); }
       }
       const conv = ctx.createConvolver(); conv.buffer = ir;
-      revIn = ctx.createGain(); revIn.gain.value = 0.4; revIn.connect(conv);
+      revIn = ctx.createGain(); revIn.gain.value = 0.45; revIn.connect(conv);
       const wet = ctx.createGain(); wet.gain.value = 0.4; conv.connect(wet); wet.connect(master);
     }
     if (ctx.state === 'suspended') ctx.resume();
     return ctx;
   }
-  function out(g, rev) {
-    g.connect(master);
-    if (rev && revIn) { const s = ctx.createGain(); s.gain.value = rev; g.connect(s); s.connect(revIn); }
+  function out(node, rev) {
+    node.connect(master);
+    if (rev && revIn) { const s = ctx.createGain(); s.gain.value = rev; node.connect(s); s.connect(revIn); }
   }
 
-  /* ---------- instruments: светлые тембры (sine / triangle + открытый lowpass) ---------- */
-  function pad(notes, t, dur, v) {
+  /* ---------- инструменты ---------- */
+  // Универсальный тон: {t, freq, dur, type, v, a, hold, to, slide, lp, lpTo, q, rev, detune, vib}
+  function tone(o) {
     const c = ac(); if (!c) return;
-    notes.forEach((n, i) => {
-      const f = hz(n);
-      const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 1100; lp.Q.value = 0.4;
-      const g = c.createGain();
-      const peak = v * (i === 0 ? 1.15 : 0.85);
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(peak, t + dur * 0.3);
-      g.gain.setValueAtTime(peak, t + dur * 0.75);
-      g.gain.linearRampToValueAtTime(0.0001, t + dur);
-      lp.connect(g); out(g, 0.45);
-      const o1 = c.createOscillator(); o1.type = 'sine'; o1.frequency.value = f; o1.connect(lp); o1.start(t); o1.stop(t + dur + 0.1);
-      const o2 = c.createOscillator(); const g2 = c.createGain(); g2.gain.value = 0.35; o2.type = 'triangle'; o2.frequency.value = f; o2.detune.value = 5; o2.connect(g2); g2.connect(lp); o2.start(t); o2.stop(t + dur + 0.1);
-    });
-  }
-  function keys(n, t, dur, v) {
-    const c = ac(); if (!c) return;
-    const f = hz(n);
+    const t = o.t, dur = o.dur == null ? 0.2 : o.dur, f = noteHz(o.freq);
+    const a = o.a == null ? 0.008 : o.a, v = Math.max(0.0002, o.v == null ? 0.05 : o.v);
     const g = c.createGain();
     g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(v, t + 0.015);
+    g.gain.exponentialRampToValueAtTime(v, t + a);
+    if (o.hold) g.gain.setValueAtTime(v, t + a + o.hold);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.setValueAtTime(2800, t); lp.frequency.exponentialRampToValueAtTime(900, t + dur);
-    g.connect(lp); out(lp, 0.35);
-    const o = c.createOscillator(); o.type = 'sine'; o.frequency.value = f; o.connect(g); o.start(t); o.stop(t + dur + 0.05);
-    const o2 = c.createOscillator(); const g2 = c.createGain(); g2.gain.value = 0.16; o2.type = 'sine'; o2.frequency.value = f * 2; o2.connect(g2); g2.connect(g); o2.start(t); o2.stop(t + dur * 0.5);
+    let node = g;
+    if (o.lp) {
+      const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.setValueAtTime(o.lp, t);
+      if (o.lpTo) lp.frequency.exponentialRampToValueAtTime(Math.max(80, o.lpTo), t + dur);
+      lp.Q.value = o.q == null ? 0.8 : o.q;
+      g.connect(lp); node = lp;
+    }
+    out(node, o.rev == null ? 0 : o.rev);
+    const osc = c.createOscillator(); osc.type = o.type || 'sine'; osc.frequency.setValueAtTime(f, t);
+    if (o.to) osc.frequency.exponentialRampToValueAtTime(o.to, t + (o.slide || dur));
+    if (o.detune) osc.detune.value = o.detune;
+    if (o.vib) {
+      const lfo = c.createOscillator(); lfo.type = 'sine'; lfo.frequency.value = o.vibRate || 5.5;
+      const lg = c.createGain(); lg.gain.value = f * (o.vib === true ? 0.006 : o.vib);
+      lfo.connect(lg); lg.connect(osc.frequency); lfo.start(t); lfo.stop(t + dur + 0.05);
+    }
+    osc.connect(g); osc.start(t); osc.stop(t + dur + 0.05);
+    return osc;
   }
-  function pluck(n, t, dur, v) {
+  // Шум: {t, dur, v, freq, freqTo, q, type, decay, rev}
+  function noise(o) {
     const c = ac(); if (!c) return;
-    const f = hz(n);
-    const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.setValueAtTime(2400, t); lp.frequency.exponentialRampToValueAtTime(800, t + dur);
-    const g = c.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(v, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    lp.connect(g); out(g, 0.3);
-    const o = c.createOscillator(); o.type = 'triangle'; o.frequency.value = f; o.connect(lp); o.start(t); o.stop(t + dur + 0.05);
-    const o2 = c.createOscillator(); const g2 = c.createGain(); g2.gain.value = 0.14; o2.type = 'sine'; o2.frequency.value = f * 2; o2.connect(g2); g2.connect(lp); o2.start(t); o2.stop(t + dur * 0.6);
-  }
-  function bass(n, t, dur, v) {
-    const c = ac(); if (!c) return;
-    const f = hz(n);
-    const g = c.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(v, t + 0.03); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 320;
-    g.connect(lp); out(lp, 0);
-    const o = c.createOscillator(); o.type = 'sine'; o.frequency.value = f; o.connect(g); o.start(t); o.stop(t + dur + 0.1);
-    const o2 = c.createOscillator(); const g2 = c.createGain(); g2.gain.value = 0.2; o2.type = 'triangle'; o2.frequency.value = f; o2.connect(g2); g2.connect(g); o2.start(t); o2.stop(t + dur + 0.1);
-  }
-  function bell(n, t, dur, v) {
-    const c = ac(); if (!c) return;
-    const f = hz(n);
-    const g = c.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(v, t + 0.006); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    out(g, 0.55);
-    [1, 2.0, 3.0].forEach((m, i) => { const o = c.createOscillator(); const gm = c.createGain(); gm.gain.value = 1 / (i + 2.0); o.type = 'sine'; o.frequency.value = f * m; o.connect(gm); gm.connect(g); o.start(t); o.stop(t + dur + 0.05); });
+    const t = o.t, dur = o.dur == null ? 0.05 : o.dur, v = o.v == null ? 0.03 : o.v;
+    const len = Math.max(1, Math.floor(c.sampleRate * dur));
+    const buf = c.createBuffer(1, len, c.sampleRate); const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, o.decay == null ? 1.6 : o.decay);
+    const src = c.createBufferSource(); src.buffer = buf;
+    const f = c.createBiquadFilter(); f.type = o.type || 'bandpass'; f.frequency.setValueAtTime(o.freq || 4000, t);
+    if (o.freqTo) f.frequency.exponentialRampToValueAtTime(o.freqTo, t + dur);
+    f.Q.value = o.q == null ? 0.9 : o.q;
+    const g = c.createGain(); g.gain.value = v;
+    src.connect(f); f.connect(g); out(g, o.rev == null ? 0.12 : o.rev); src.start(t);
   }
   function kick(t, v) {
-    const c = ac(); if (!c) return;
-    const o = c.createOscillator(); o.type = 'sine'; o.frequency.setValueAtTime(125, t); o.frequency.exponentialRampToValueAtTime(58, t + 0.11);
-    const g = c.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(v || 0.08, t + 0.006); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.17);
-    o.connect(g); out(g, 0); o.start(t); o.stop(t + 0.25);
+    tone({ t, freq: 150, to: 46, slide: 0.11, dur: 0.2, type: 'sine', v: v == null ? 0.11 : v, a: 0.004, rev: 0 });
+    noise({ t, dur: 0.012, v: (v == null ? 0.11 : v) * 0.25, type: 'highpass', freq: 2500, rev: 0 });
   }
-  function brush(t, dur, v, freq, q) {
-    const c = ac(); if (!c) return;
-    const len = Math.max(1, Math.floor(c.sampleRate * dur)); const buf = c.createBuffer(1, len, c.sampleRate); const d = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2);
-    const s = c.createBufferSource(); s.buffer = buf; const f = c.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq || 4500; f.Q.value = q || 0.9;
-    const g = c.createGain(); g.gain.value = v || 0.02; s.connect(f); f.connect(g); out(g, 0.25); s.start(t);
+  function snare(t, v) {
+    noise({ t, dur: 0.13, v: v == null ? 0.06 : v, freq: 1900, q: 0.7, rev: 0.15 });
+    tone({ t, freq: 190, to: 140, slide: 0.07, dur: 0.09, type: 'triangle', v: (v == null ? 0.06 : v) * 0.5, rev: 0 });
   }
+  function clap(t, v) {
+    const vv = v == null ? 0.05 : v;
+    noise({ t, dur: 0.03, v: vv * 0.7, freq: 1500, q: 0.8, rev: 0.1 });
+    noise({ t: t + 0.012, dur: 0.03, v: vv * 0.8, freq: 1500, q: 0.8, rev: 0.1 });
+    noise({ t: t + 0.024, dur: 0.12, v: vv, freq: 1600, q: 0.7, rev: 0.2 });
+  }
+  function hat(t, v, open) {
+    noise({ t, dur: open ? 0.2 : 0.035, v: v == null ? 0.02 : v, type: 'highpass', freq: 8000, decay: open ? 2.2 : 1.4, rev: 0.05 });
+  }
+  function shaker(t, v) { noise({ t, dur: 0.05, v: v == null ? 0.02 : v, freq: 6000, q: 1.3, decay: 1.8, rev: 0.08 }); }
+  // Бас: saw/square через lowpass + синус-подложка
+  function bass(t, freq, dur, v, o) {
+    o = o || {}; const vv = v == null ? 0.08 : v;
+    tone({ t, freq, dur, type: o.type || 'sawtooth', v: vv, a: 0.004, lp: o.lp || 420, lpTo: o.lpTo || 170, q: o.q == null ? 2 : o.q, rev: 0 });
+    tone({ t, freq, dur, type: 'sine', v: vv * 0.85, a: 0.004, rev: 0 });
+  }
+  function pluck(note, t, dur, v, o) {
+    o = o || {};
+    tone({ t, freq: note, dur, type: o.type || 'triangle', v, a: 0.006, lp: o.lp || 2600, lpTo: o.lpTo || 900, q: 0.8, rev: o.rev == null ? 0.28 : o.rev });
+    tone({ t, freq: up(note, 1), dur: dur * 0.6, type: 'sine', v: v * 0.3, a: 0.006, rev: 0.2 });
+  }
+  function keys(note, t, dur, v, o) {
+    o = o || {};
+    tone({ t, freq: note, dur, type: 'sine', v, a: 0.012, lp: o.lp || 2800, lpTo: o.lpTo || 900, rev: o.rev == null ? 0.3 : o.rev });
+    tone({ t, freq: up(note, 1), dur: dur * 0.5, type: 'sine', v: v * 0.22, a: 0.012, rev: 0.2 });
+    tone({ t, freq: up(note, 2), dur: dur * 0.3, type: 'sine', v: v * 0.08, a: 0.012, rev: 0.15 });
+  }
+  function lead(note, t, dur, v, o) {
+    o = o || {};
+    tone({ t, freq: note, dur, type: o.type || 'sawtooth', v, a: o.a == null ? 0.01 : o.a, lp: o.lp || 1800, lpTo: o.lpTo || 1100, q: o.q == null ? 1.2 : o.q, rev: o.rev == null ? 0.25 : o.rev, vib: o.vib == null ? true : o.vib });
+    tone({ t, freq: note, dur, type: 'triangle', v: v * 0.45, a: 0.01, rev: 0.2 });
+  }
+  function stab(notes, t, dur, v, o) {
+    o = o || {};
+    notes.forEach((n, i) => {
+      tone({ t: t + i * (o.strum || 0), freq: n, dur, type: o.type || 'sawtooth', v: v * (i === 0 ? 1 : 0.85), a: o.a == null ? 0.004 : o.a, lp: o.lp || 1500, lpTo: o.lpTo || 600, q: o.q == null ? 1.4 : o.q, rev: o.rev == null ? 0.25 : o.rev });
+      tone({ t: t + i * (o.strum || 0), freq: n, dur: dur * 0.8, type: 'triangle', v: v * 0.4, a: 0.004, rev: 0.2 });
+    });
+  }
+  function pad(notes, t, dur, v, o) {
+    o = o || {};
+    notes.forEach((n, i) => {
+      tone({ t, freq: n, dur, type: 'sine', v: v * (i === 0 ? 1.1 : 0.85), a: dur * 0.28, hold: dur * 0.42, lp: o.lp || 1100, lpTo: o.lp || 1100, rev: 0.4 });
+      tone({ t, freq: n, dur, type: 'triangle', v: v * 0.35, a: dur * 0.28, hold: dur * 0.42, detune: 6, lp: o.lp || 1100, lpTo: o.lp || 1100, rev: 0.4 });
+    });
+  }
+  function bell(note, t, dur, v) {
+    tone({ t, freq: note, dur, type: 'sine', v, a: 0.004, rev: 0.5 });
+    tone({ t, freq: up(note, 1), dur: dur * 0.7, type: 'sine', v: v * 0.35, a: 0.004, rev: 0.45 });
+    tone({ t, freq: up(note, 2), dur: dur * 0.45, type: 'sine', v: v * 0.14, a: 0.004, rev: 0.4 });
+  }
+  function riser(t, dur, v) { noise({ t, dur, v: v == null ? 0.03 : v, freq: 600, freqTo: 6000, q: 0.8, decay: 0.4, rev: 0.3 }); }
 
-  /* ---------- tracks: мажор, бодрый темп, светлые арпеджио ---------- */
-  const TRACKS = {};
+  const K = window.HWMusicKit = { noteHz, up, tone, noise, kick, snare, clap, hat, shaker, bass, pluck, keys, lead, stab, pad, bell, riser };
 
-  /* Lobby — casino lounge-pop: Cmaj7 | Am7 | Fmaj7 | G7, 104 bpm, бодрые клавиши, шейкер, колокольчики */
-  (function () {
-    const bars = [
-      { ch: ['C3', 'E3', 'G3', 'B3'], root: 'C2', alt: 'G2', top: 'E5' },
-      { ch: ['A2', 'E3', 'G3', 'C4'], root: 'A2', alt: 'E3', top: 'C5' },
-      { ch: ['F2', 'C3', 'E3', 'A3'], root: 'F2', alt: 'C3', top: 'A4' },
-      { ch: ['G2', 'D3', 'F3', 'B3'], root: 'G2', alt: 'D3', top: 'B4' }
-    ];
-    const arp = [0, 1, 2, 3, 2, 1, 2, 3];
-    TRACKS.lobby = {
-      bpm: 104, spb: 16, len: 16,
-      play(s, t, barIdx) {
-        const b = bars[barIdx % 4], inBar = s % 16;
-        if (inBar === 0) { pad(b.ch, t, (60 / 104) * 4, 0.028); bass(b.root, t, 0.42, 0.075); }
-        if (inBar === 4 || inBar === 12) bass(b.alt, t, 0.3, 0.06);
-        if (inBar === 8) bass(b.root, t, 0.42, 0.07);
-        if (inBar === 14) bass(b.alt, t, 0.22, 0.055);
-        if (inBar % 2 === 0) { const k = arp[(inBar / 2) % 8]; keys(up(b.ch[k], 1), t, 0.55, 0.04 + (inBar % 4 === 0 ? 0.014 : 0)); }
-        if (inBar % 4 === 2) brush(t, 0.045, 0.018, 5200);
-        if (inBar === 0) kick(t, 0.07);
-        if (inBar === 8) kick(t, 0.055);
-        if (inBar === 4 || inBar === 12) brush(t, 0.07, 0.02, 1700, 0.8);
-        if (inBar === 0 && barIdx % 2 === 0) bell(b.top, t + 0.01, 1.3, 0.022);
-        if (inBar === 10 && barIdx % 2 === 1) bell(up(b.top, 1), t, 1.0, 0.016);
-      }
-    };
-  })();
-
-  /* Slot — Vault of Ra: светлый восточный поп, D major, 96 bpm, тёплый плюк, шейкер, бубен */
-  (function () {
-    const scale = ['D4', 'E4', 'F#4', 'G4', 'A4', 'B4', 'C#5', 'D5', 'E5', 'F#5', 'G5', 'A5'];
-    const mel = [0, 2, 3, 4, 3, 2, 0, 2, 3, 5, 4, 3, 2, 4, 3, 1];
-    const mel2 = [7, 6, 5, 4, 5, 6, 7, 8, 7, 6, 5, 4, 3, 4, 2, 0];
-    const bars = [
-      { ch: ['D3', 'A3', 'D4', 'F#4'], root: 'D2', alt: 'A2' },
-      { ch: ['G2', 'D3', 'G3', 'B3'], root: 'G2', alt: 'D3' },
-      { ch: ['A2', 'E3', 'A3', 'C#4'], root: 'A2', alt: 'E3' },
-      { ch: ['B2', 'F#3', 'B3', 'D4'], root: 'B2', alt: 'F#3' }
-    ];
-    TRACKS.slot = {
-      bpm: 96, spb: 16, len: 16,
-      play(s, t, barIdx) {
-        const b = bars[barIdx % 4], inBar = s % 16;
-        if (inBar === 0) { pad(b.ch, t, (60 / 96) * 4, 0.026); bass(b.root, t, 0.4, 0.075); }
-        if (inBar === 8) bass(b.alt, t, 0.35, 0.06);
-        if (inBar % 4 === 0) kick(t, inBar === 0 ? 0.08 : 0.06);
-        if (inBar % 4 === 2) brush(t, 0.04, 0.018, 5000);
-        if (inBar === 4 || inBar === 12) brush(t, 0.06, 0.018, 1900, 1.0);
-        if (inBar % 2 === 0) { const pat = barIdx % 2 ? mel2 : mel; pluck(scale[pat[(inBar / 2) % 16] % scale.length], t, 0.32, 0.038); }
-        if (inBar === 12 && barIdx % 2 === 1) bell('A5', t, 1.0, 0.018);
-        if (inBar === 0 && barIdx % 4 === 0) bell('D6', t + 0.01, 0.9, 0.014);
-      }
-    };
-  })();
-
-  /* Blackjack — Privé swing: ii-V-I-vi в C, 92 bpm, walking bass, тёплые аккорды, щётки */
-  (function () {
-    const bars = [
-      { ch: ['D3', 'F3', 'A3', 'C4'], walk: ['D2', 'F2', 'A2', 'C3'] },
-      { ch: ['G3', 'B3', 'D4', 'F4'], walk: ['G2', 'B2', 'D3', 'F3'] },
-      { ch: ['C3', 'E3', 'G3', 'B3'], walk: ['C3', 'E3', 'G3', 'A2'] },
-      { ch: ['A2', 'E3', 'G3', 'C4'], walk: ['A2', 'C3', 'E3', 'G2'] }
-    ];
-    TRACKS.blackjack = {
-      bpm: 92, spb: 16, len: 16,
-      play(s, t, barIdx) {
-        const b = bars[barIdx % 4], inBar = s % 16;
-        if (inBar % 4 === 0) bass(b.walk[(inBar / 4) % 4], t, 0.4, 0.068);
-        if (inBar === 0) b.ch.forEach((n, i) => keys(n, t + i * 0.015, 1.1, 0.034));
-        if (inBar === 10) b.ch.slice(1).forEach(n => keys(up(n, 1), t, 0.45, 0.024));
-        if ([0, 6, 8, 12, 14].includes(inBar)) brush(t, inBar === 0 ? 0.07 : 0.04, inBar === 0 ? 0.018 : 0.012, 5200, 0.8);
-        if (inBar === 4 || inBar === 12) brush(t, 0.06, 0.02, 1700, 0.8);
-        if (inBar === 2 && barIdx % 2 === 0) bell('G5', t, 0.8, 0.016);
-      }
-    };
-  })();
-
-  /* Roulette — парижский вальс 3/4 в C: C | F | G7 | C, 132 bpm, аккордеон-подложка, пиццикато-бас */
-  (function () {
-    const bars = [
-      { ch: ['C3', 'E3', 'G3', 'C4'], root: 'C2', top: ['E4', 'G4', 'C5'] },
-      { ch: ['F2', 'C3', 'F3', 'A3'], root: 'F2', top: ['A4', 'C5', 'F5'] },
-      { ch: ['G2', 'D3', 'F3', 'B3'], root: 'G2', top: ['B4', 'D5', 'G5'] },
-      { ch: ['C3', 'E3', 'G3', 'C4'], root: 'C2', top: ['E4', 'G4', 'C5'] }
-    ];
-    TRACKS.roulette = {
-      bpm: 132, spb: 12, len: 12,
-      play(s, t, barIdx) {
-        const b = bars[barIdx % 4], inBar = s % 12;
-        if (inBar === 0) { pad(b.ch, t, (60 / 132) * 6, 0.028); bass(b.root, t, 0.35, 0.07); }
-        if (inBar === 4) bass(b.ch[1], t, 0.25, 0.05);
-        if (inBar === 8) bass(b.ch[2], t, 0.25, 0.05);
-        if (inBar % 4 === 0) { const k = (inBar / 4) % 3; keys(b.top[k], t, 0.6, 0.042); }
-        if (inBar % 2 === 0) brush(t, 0.03, 0.012, 5200);
-        if (inBar === 6 && barIdx % 2 === 1) bell(b.top[0], t, 0.9, 0.016);
-      }
-    };
-  })();
-
-  /* Crash — яркий synth-pop: C | G | Am | F, 116 bpm, бодрое арпеджио, мягкий кик, шейкер */
-  (function () {
-    const bars = [
-      { ch: ['C3', 'E3', 'G3', 'C4'], root: 'C2', arp: ['C5', 'E5', 'G5', 'E5'] },
-      { ch: ['G2', 'D3', 'G3', 'B3'], root: 'G2', arp: ['B4', 'D5', 'G5', 'D5'] },
-      { ch: ['A2', 'E3', 'A3', 'C4'], root: 'A2', arp: ['A4', 'C5', 'E5', 'C5'] },
-      { ch: ['F2', 'C3', 'F3', 'A3'], root: 'F2', arp: ['F4', 'A4', 'C5', 'A4'] }
-    ];
-    TRACKS.crash = {
-      bpm: 116, spb: 16, len: 16,
-      play(s, t, barIdx) {
-        const b = bars[barIdx % 4], inBar = s % 16;
-        if (inBar === 0) { pad(b.ch, t, (60 / 116) * 4, 0.024); bass(b.root, t, 0.3, 0.075); }
-        if (inBar === 8) bass(b.root, t, 0.3, 0.06);
-        if (inBar % 4 === 0) kick(t, 0.075);
-        if (inBar % 4 === 2) brush(t, 0.04, 0.02, 5000);
-        if (inBar % 2 === 0) pluck(b.arp[(inBar / 2) % 4], t, 0.18, 0.038);
-        if (inBar === 14) bass(b.root, t, 0.2, 0.055);
-        if (inBar === 0 && barIdx % 4 === 0) bell('G5', t + 0.01, 0.8, 0.016);
-      }
-    };
-  })();
-
-  /* ---------- scheduler ---------- */
+  /* ---------- планировщик ---------- */
+  function tracks() { return window.HWMusicTracks || {}; }
   function scheduleStep(s, t) {
     if (!cur) return;
-    const spb = cur.spb, barIdx = Math.floor(s / spb);
+    const spb = cur.spb || 16, barIdx = Math.floor(s / spb);
     try { cur.play(s, t, barIdx); } catch (e) {}
   }
   function tick() {
     if (!cur || !ctx) return;
-    const stepDur = 60 / cur.bpm / 4;
-    if (nextT < ctx.currentTime - 0.5) nextT = ctx.currentTime + 0.05; // после паузы вкладки — не догонять
+    const stepDur = 60 / (cur.bpm || 100) / 4;
+    if (nextT < ctx.currentTime - 0.5) nextT = ctx.currentTime + 0.05;
     while (nextT < ctx.currentTime + 0.25) {
       if (!muted) scheduleStep(step, nextT);
       step++; nextT += stepDur;
@@ -1873,9 +1993,11 @@ body[data-screen="tower"]::before{background:radial-gradient(1100px 600px at 80%
   }
   function startTrack(name) {
     if (!ctx) return;
-    const t = TRACKS[name] || TRACKS.lobby;
+    const T = tracks();
+    const t = T[name] || T.lobby || T[Object.keys(T)[0]];
+    if (!t) return;
     stopTimer();
-    cur = t; curName = Object.keys(TRACKS).find(k => TRACKS[k] === t) || 'lobby';
+    cur = t; curName = name && T[name] ? name : (Object.keys(T).find(k => T[k] === t) || 'lobby');
     step = 0; nextT = ctx.currentTime + 0.1;
     timer = setInterval(tick, 60);
     tick();
@@ -1891,7 +2013,8 @@ body[data-screen="tower"]::before{background:radial-gradient(1100px 600px at 80%
     play(name) {
       curName = name || curName || 'lobby';
       if (!started || !ctx) return;
-      if (cur === TRACKS[curName] && timer) return;
+      const T = tracks();
+      if (cur === T[curName] && timer) return;
       startTrack(curName);
     },
     setMuted(m) {
@@ -1902,13 +2025,659 @@ body[data-screen="tower"]::before{background:radial-gradient(1100px 600px at 80%
       }
     },
     isMuted() { return muted; },
-    current() { return curName; }
+    current() { return curName; },
+    names() { return Object.keys(tracks()); }
   };
   document.addEventListener('visibilitychange', () => {
     if (!ctx) return;
     if (document.hidden) { try { ctx.suspend(); } catch (e) {} }
     else if (!muted) { try { ctx.resume(); } catch (e) {} }
   });
+})();
+
+</script>
+<script>
+/* HW GAMING — музыкальные треки демо-казино (27.12, ночная волна: 4 композитора × 30 кругов + арт-директор).
+   Формат: window.HWMusicTracks.<name> = { bpm, spb, len, play(s, t, barIdx) }. Инструменты — window.HWMusicKit (js/music.js).
+   lobby — Vegas lounge-pop / funky house, C major, 120 bpm · slot — oriental pop-house, D harmonic major, 116 bpm
+   crash — electro-house / synth-pop, C major, 124 bpm · blackjack — Vegas swing / jazz-funk lounge, C major, 112 bpm
+   roulette — Paris cabaret waltz / electro-swing 3/4, C major, 138 bpm */
+
+/* ===== lobby.js ===== */
+/* HW GAMING — lobby theme: bright Vegas casino lounge-pop / funky house, C major, 120 bpm.
+   A: C Am F G | B: F G C G7 — 4-on-the-floor, funky octave bass, chord stabs, arp, hook lead, bell jingles. */
+(function () {
+  const K = window.HWMusicKit;
+  const T = window.HWMusicTracks = window.HWMusicTracks || {};
+  const BPM = 120;
+  const ST = 60 / BPM / 4;      // 16th note, seconds (0.125)
+
+  // ---------- harmony: 8-bar loop ----------
+  const CH = {
+    C:  { root: 'C2', oct: 'C3', fifth: 'G2', stab: ['C3', 'E4', 'G4'], arp: { p: 'G5', a: ['E5', 'G5', 'C6', 'E6'] } },
+    Am: { root: 'A2', oct: 'A3', fifth: 'E3', stab: ['A2', 'C4', 'A4'], arp: { p: 'A5', a: ['E5', 'A5', 'C6', 'E6'] } },
+    F:  { root: 'F2', oct: 'F3', fifth: 'C3', stab: ['F2', 'C4', 'A4'], arp: { p: 'A5', a: ['F5', 'A5', 'C6', 'F6'] } },
+    G:  { root: 'G2', oct: 'G3', fifth: 'D3', stab: ['G2', 'B3', 'G4'], arp: { p: 'G5', a: ['D5', 'G5', 'B5', 'D6'] } },
+    G7: { root: 'G2', oct: 'G3', fifth: 'D3', stab: ['G2', 'B3', 'F4'], arp: { p: 'G5', a: ['D5', 'F5', 'B5', 'D6'] } }
+  };
+  const PROG = ['C', 'Am', 'F', 'G', 'F', 'G7', 'C', 'G7'];   // B: F G7 C G7 — dominant 7th matches the F6 peak in the hook
+  // bass approach note on step 14 of each bar — leads into the next root
+  const APPR = ['G2', 'E2', 'D2', 'E2', 'D2', 'G2', 'D2', 'G2'];
+
+  // ---------- hook: [step, note, durSteps] ----------
+  const HOOK_A = [
+    [[0, 'E5', 3], [3, 'G5', 1], [4, 'C6', 4], [8, 'C6', 1], [9, 'B5', 1], [10, 'A5', 2], [12, 'G5', 2], [14, 'E5', 2]],
+    [[0, 'A5', 3], [3, 'C6', 1], [4, 'E6', 4], [8, 'E6', 1], [9, 'D6', 1], [10, 'C6', 2], [12, 'A5', 2], [14, 'E5', 2]],
+    [[0, 'F5', 3], [3, 'A5', 1], [4, 'C6', 4], [8, 'A5', 1], [9, 'G5', 1], [10, 'A5', 2], [12, 'C6', 2], [14, 'A5', 2]],
+    [[0, 'B5', 3], [3, 'D6', 1], [4, 'D6', 2], [6, 'B5', 2], [8, 'C6', 1], [9, 'B5', 1], [10, 'A5', 2], [12, 'G5', 3]]
+  ];
+  const HOOK_B = [
+    [[0, 'A5', 3], [3, 'C6', 1], [4, 'F6', 4], [8, 'E6', 1], [9, 'D6', 1], [10, 'C6', 2], [12, 'A5', 2], [14, 'C6', 2]],
+    [[0, 'B5', 3], [3, 'D6', 1], [4, 'F6', 4], [8, 'E6', 1], [9, 'D6', 1], [10, 'B5', 2], [12, 'D6', 2], [14, 'B5', 2]],
+    [[0, 'G5', 1], [1, 'C6', 1], [2, 'E6', 2], [4, 'D6', 2], [6, 'C6', 2], [8, 'E6', 2], [10, 'D6', 2], [12, 'C6', 4]],
+    [[0, 'B5', 3], [3, 'D6', 1], [4, 'F6', 4], [8, 'E6', 1], [9, 'D6', 1], [10, 'B5', 2], [12, 'G5', 3]]
+  ];
+
+  // ---------- bass patterns: [step, which, durSteps, vel] ----------
+  const BASS_A = [[0, 'root', 2.2, 0.09], [3, 'oct', 1, 0.064], [6, 'root', 1.4, 0.082], [8, 'fifth', 1.2, 0.076], [11, 'oct', 1, 0.064], [14, 'appr', 1.2, 0.08]];
+  const BASS_B = [[0, 'root', 1.8, 0.09], [2, 'oct', 0.8, 0.058], [6, 'root', 1.4, 0.082], [8, 'fifth', 1.2, 0.076], [11, 'oct', 1, 0.064], [14, 'appr', 1.2, 0.08]];
+
+  // ---------- voices ----------
+  function leadNote(note, t, durSteps, v, bright) {
+    // articulation: 16ths slightly detached, long notes held
+    const dur = durSteps >= 4 ? durSteps * ST * 0.94 : durSteps >= 2 ? durSteps * ST * 0.9 : ST * 0.82;
+    const lp = bright ? 3000 : 2400;
+    const f = K.noteHz(note);
+    if (durSteps >= 4) K.lead(note, t, dur, v, { type: 'sawtooth', lp, lpTo: lp * 0.6, q: 1.7, vib: 0.0009, rev: 0.26 });
+    else K.tone({ t, freq: f, dur, type: 'sawtooth', v, a: 0.012, lp, lpTo: lp * 0.6, q: 1.7, rev: 0.26 });
+    // B-part: fatten the peak notes (F6) with a soft octave below
+    if (bright && f > 1390) K.tone({ t, freq: f * 0.5, dur: dur * 0.95, type: 'triangle', v: v * 0.5, a: 0.02, rev: 0.24 });
+  }
+  function stabChord(notes, t, dur, v, bright) {
+    const lp = bright ? 2500 : 2100;
+    for (let i = 0; i < notes.length; i++) {
+      const top = i === notes.length - 1;   // top voice: soft e-piano-like triangle over the brassy saws
+      K.tone({ t: t + i * 0.004, freq: notes[i], dur, type: top ? 'triangle' : 'sawtooth', v: v * (i === 0 ? 1 : 0.9), a: 0.003, lp: top ? lp * 1.5 : lp, lpTo: top ? 1100 : 640, q: top ? 1 : 1.6, rev: 0.22, detune: top ? 6 : 0 });
+    }
+  }
+  function arpNote(note, t, v) {
+    K.tone({ t, freq: note, dur: 0.14, type: 'triangle', v, a: 0.004, lp: 3800, lpTo: 1500, q: 0.9, rev: 0.3 });
+  }
+  function bassNote(note, t, dur, v) {
+    K.bass(t, note, dur, v, { lp: 520, lpTo: 200, q: 2.4 });
+  }
+  // slot-coin chime: sine fundamental + octave + inharmonic 2.76 partial (only if it stays below ~6 kHz)
+  function chime(note, t, dur, v, coin) {
+    const f = K.noteHz(note);
+    K.tone({ t, freq: f, dur, type: 'sine', v, a: 0.003, rev: 0.5 });
+    K.tone({ t, freq: f * 2, dur: dur * 0.7, type: 'sine', v: v * 0.3, a: 0.003, rev: 0.45 });
+    if (coin && f * 2.76 < 6000) K.tone({ t, freq: f * 2.76, dur: dur * 0.22, type: 'sine', v: v * 0.16, a: 0.002, rev: 0.4 });
+  }
+
+  T.lobby = {
+    bpm: BPM, spb: 16, len: 16,
+    play(s, t, barIdx) {
+      const inBar = s % 16;
+      const bar = ((barIdx % 8) + 8) % 8;
+      const partB = bar >= 4;
+      const ch = CH[PROG[bar]];
+
+      // ---- drums ----
+      if (inBar % 4 === 0) K.kick(t, inBar === 0 ? 0.105 : inBar === 8 ? 0.098 : 0.093);
+      if (inBar === 4) K.snare(t, 0.045);
+      if (inBar === 12) K.clap(t, 0.045);
+      if (inBar % 4 === 2) {                                   // offbeat hat, slightly laid back; in B open/closed alternate
+        const open = !partB || inBar === 2 || inBar === 10;
+        K.hat(t + 0.008, open ? (partB ? 0.016 : 0.013) : 0.011, open);
+      }
+      if (inBar % 4 === 3 && (partB || inBar % 8 === 7)) K.shaker(t + 0.018, partB ? 0.014 : 0.011);   // 16th ghost, swung late: 2/bar in A, 4/bar in B
+      // fills at phrase ends
+      if (bar === 3 && inBar === 14) { K.snare(t, 0.02); K.riser(t, 0.25, 0.014); }   // short whoosh into B
+      if (bar === 3 && inBar === 15) K.snare(t, 0.028);
+      if (bar === 7 && inBar === 14) K.kick(t, 0.07);
+      if (bar === 7 && inBar === 15) K.snare(t, 0.024);        // flam into the loop restart
+
+      // ---- bass ----
+      const bp = (bar === 4 || bar === 6) ? BASS_B : BASS_A;   // B: ghost-16th bass on F and C bars, straight on G/G7
+      for (let i = 0; i < bp.length; i++) {
+        if (bp[i][0] === inBar) bassNote(bp[i][1] === 'appr' ? APPR[bar] : ch[bp[i][1]], t, Math.max(0.08, bp[i][2] * ST * 0.9), bp[i][3]);
+      }
+
+      // ---- chord stabs (offbeat 2 & 4) ----
+      if (inBar === 6 || inBar === 14) stabChord(ch.stab, t, 0.15, partB ? 0.03 : 0.028, partB);
+
+      // ---- arp ----
+      if (inBar % 4 === 2) arpNote(ch.arp.a[(inBar - 2) >> 2], t, partB ? 0.03 : 0.026);   // rising arp on the offbeats: E5 G5 C6 E6
+      else if (partB && inBar === 1) arpNote(ch.arp.p, t, 0.024);              // B: 16th pickup before the arp
+
+      // ---- lead hook ----
+      const hook = partB ? HOOK_B[bar - 4] : HOOK_A[bar];
+      for (let i = 0; i < hook.length; i++) {
+        if (hook[i][0] === inBar) leadNote(hook[i][1], t, hook[i][2], partB ? 0.048 : 0.045, partB);
+      }
+
+      // ---- jingles ----
+      if (bar === 3 && inBar === 13) chime('D6', t, 0.45, 0.018);
+      if (bar === 3 && inBar === 15) chime('G6', t, 0.6, 0.022);
+      if (bar === 7 && inBar === 10) K.riser(t, 0.75, 0.022);   // long sweep into the loop restart
+      if (bar === 7 && inBar === 13) chime('G6', t, 0.4, 0.017);
+      if (bar === 7 && inBar === 14) chime('B6', t, 0.45, 0.019);
+      if (bar === 7 && inBar === 15) chime('D7', t, 0.5, 0.02, true);
+      if (bar === 0 && inBar === 0) chime('C7', t + 0.01, 1.0, 0.016, true);
+      if (bar === 4 && inBar === 0) chime('C6', t + 0.01, 0.8, 0.016, true);
+    }
+  };
+})();
+
+/* ===== slot.js ===== */
+/* HW GAMING — slot theme (Vault of Ra / Koi / Royal Keno / Plinko): «oriental pop-house».
+   D harmonic major (D Eb F# G A B C#) + неаполитанский Eb+, 116 bpm, 8-тактовая форма A(A) + B.
+   Кандидат для T.slot. Инструменты — window.HWMusicKit (K). */
+(function () {
+  const K = window.HWMusicKit;
+  const T = window.HWMusicTracks = window.HWMusicTracks || {};
+  const BPM = 116;
+
+  /* 8 тактов: D | Eb+ | D | A7 | G | D | Eb+ | A7 */
+  const BARS = [
+    { root: 'D2',  oct: 'D3',  fifth: 'A2',  stab: ['D4', 'F#4', 'A4'],  top: ['F#4', 'A4'],  arp: ['D5', 'F#5', 'A5', 'D6'] },
+    { root: 'Eb2', oct: 'Eb3', fifth: 'Bb2', stab: ['Eb4', 'G4', 'B4'],  top: ['G4', 'B4'],   arp: ['Eb5', 'G5', 'B5', 'Eb6'] },
+    { root: 'D2',  oct: 'D3',  fifth: 'A2',  stab: ['D4', 'F#4', 'A4'],  top: ['F#4', 'A4'],  arp: ['D5', 'F#5', 'A5', 'D6'] },
+    { root: 'A2',  oct: 'A3',  fifth: 'E2',  stab: ['A3', 'C#4', 'G4'],  top: ['C#4', 'G4'],  arp: ['A4', 'C#5', 'E5', 'G5'] },
+    { root: 'G2',  oct: 'G3',  fifth: 'D3',  stab: ['G3', 'B3', 'D4'],   top: ['B3', 'D4'],   arp: ['G4', 'B4', 'D5', 'G5'] },
+    { root: 'D2',  oct: 'D3',  fifth: 'A2',  stab: ['D4', 'F#4', 'A4'],  top: ['F#4', 'A4'],  arp: ['D5', 'F#5', 'A5', 'D6'] },
+    { root: 'Eb2', oct: 'Eb3', fifth: 'Bb2', stab: ['Eb4', 'G4', 'B4'],  top: ['G4', 'B4'],   arp: ['Eb5', 'G5', 'B5', 'Eb6'] },
+    { root: 'A2',  oct: 'A3',  fifth: 'E2',  stab: ['A3', 'C#4', 'G4'],  top: ['C#4', 'G4'],  arp: ['A4', 'C#5', 'E5', 'G5'] }
+  ];
+
+  /* Хук: A — 4 такта, B — 4 такта (выше, «антем») */
+  const MEL = [
+    [[0, 'A4', .26], [2, 'A4', .14], [4, 'B4', .14], [6, 'A4', .14], [8, 'F#4', .14], [10, 'G4', .14], [12, 'A4', .26]],
+    [[0, 'D5', .26], [2, 'D5', .14], [4, 'C#5', .14], [6, 'D5', .14], [8, 'B4', .14], [10, 'C#5', .14], [12, 'D5', .26]],
+    [[0, 'Eb5', .26], [2, 'Eb5', .14], [4, 'D5', .14], [6, 'Eb5', .14], [8, 'F#5', .14], [10, 'G5', .14, 'F#5'], [12, 'A5', .28]],
+    [[0, 'A5', .22], [2, 'G5', .14], [4, 'F#5', .14], [6, 'Eb5', .14], [8, 'D5', .14], [10, 'C#5', .12], [11, 'D5', .1, 'C#5'], [12, 'C#5', .28]],
+    [[0, 'B5', .28], [2, 'B5', .14], [4, 'A5', .14], [6, 'B5', .14], [8, 'D6', .28], [10, 'B5', .14], [12, 'A5', .24]],
+    [[0, 'A5', .28], [2, 'A5', .14], [4, 'F#5', .14], [6, 'A5', .14], [8, 'D6', .28], [10, 'A5', .14], [12, 'F#5', .24]],
+    [[0, 'B5', .28], [2, 'B5', .14], [4, 'G5', .14], [6, 'B5', .14], [8, 'Eb6', .28], [10, 'B5', .14], [12, 'G5', .24]],
+    [[0, 'A5', .2], [2, 'A5', .14], [4, 'G5', .14], [6, 'F#5', .14], [8, 'Eb5', .14], [10, 'D5', .14], [12, 'C#5', .28]]
+  ];
+
+  /* Бас: диско-октавы с 16-й синкопой перед 2-й долей. [шаг, r/o/f, длительность, громкость] */
+  const BASS = [
+    [0, 'r', .38, .095], [2, 'o', .1, .065], [3, 'r', .09, .06],
+    [6, 'o', .1, .07], [8, 'r', .36, .09], [14, 'f', .2, .08]
+  ];
+  const BASS_AT = {};
+  BASS.forEach(e => { BASS_AT[e[0]] = e; });
+  /* B — плотный октавный «памп» в 8-х (диско-хаус), подъём энергии */
+  const BASS_B = [
+    [0, 'r', .34, .095], [2, 'o', .1, .065], [4, 'r', .16, .085],
+    [6, 'o', .1, .07], [8, 'r', .3, .09], [10, 'o', .1, .07], [14, 'f', .18, .08]
+  ];
+  const BASS_B_AT = {};
+  BASS_B.forEach(e => { BASS_B_AT[e[0]] = e; });
+
+  /* Акценты: колокольчики/джинглы и «монетные» искры [шаг, нота, громкость] */
+  const ACC = [
+    { bellStep: 0, bellNote: 'D6', bellDur: .9, bellV: .02, sparks: [[14, 'A7', .014]] },
+    { sparks: [[14, 'D7', .016]] },
+    { bellStep: 0, bellNote: 'F#6', bellDur: .7, bellV: .014 },
+    { bellStep: 12, bellNote: 'D6', bellDur: .5, bellV: .022 },
+    { bellStep: 0, bellNote: 'D6', bellDur: 1.0, bellV: .024, sparks: [[14, 'D7', .016]] },
+    { bellStep: 8, bellNote: 'D6', bellDur: .7, bellV: .018, sparks: [[14, 'D7', .016]] },
+    { bellStep: 8, bellNote: 'Eb6', bellDur: .8, bellV: .02, sparks: [[14, 'Eb7', .014]] },
+    /* джекпот-джингл в конце цикла: D7 → F#7 → A7 */
+    { bellStep: 12, bellNote: 'D6', bellDur: .8, bellV: .02, sparks: [[13, 'D7', .014], [14, 'F#7', .016], [15, 'A7', .018]] }
+  ];
+
+  const ARP_SEQ = [0, 1, 2, 3, 2, 1, 2, 3];
+
+  T.slot = {
+    bpm: BPM, spb: 16, len: 16,
+    play(s, t, barIdx) {
+      const inBar = s % 16;
+      const bar = barIdx % 8;
+      const cyc = Math.floor(barIdx / 8) % 2;   // 2-й цикл (такты 8–15) — вариация: лид в A теплее (K.lead), арп реже
+      const b = BARS[bar];
+      const isB = bar >= 4;
+
+      /* --- ударные --- */
+      if (inBar === 0) K.kick(t, 0.12);
+      else if (inBar === 4) K.kick(t, 0.095);
+      else if (inBar === 8) K.kick(t, 0.11);
+      else if (inBar === 12) K.kick(t, 0.095);
+      /* кик-подкачка на «и» 4-й доли перед B и перед началом цикла */
+      if ((bar === 3 || bar === 7) && inBar === 14) K.kick(t, 0.085);
+      if (inBar === 4 || inBar === 12) K.clap(t, isB ? 0.056 : 0.05);
+      /* снейр-«раскат» в конце A (шаги 14–15) — подводка к антему B */
+      if (bar === 3 && (inBar === 14 || inBar === 15)) K.noise({ t, dur: 0.09, v: inBar === 14 ? 0.03 : 0.038, freq: 1900, q: 0.7, decay: 1.5, rev: 0.15 });
+      if (inBar === 2 || inBar === 6 || inBar === 10) K.hat(t, isB ? 0.022 : 0.018);
+      if (inBar === 14) K.hat(t, isB ? 0.028 : 0.02, true);
+      /* райзер — «раскрутка барабанов» перед B (конец такта 3); «тарелка» на старте A и B */
+      if ((bar === 3 || bar === 7) && inBar === 12) K.riser(t, 0.5, bar === 3 ? 0.026 : 0.022);
+      if ((bar === 0 || bar === 4) && inBar === 0) K.noise({ t, dur: 0.45, v: 0.022, type: 'highpass', freq: 6500, decay: 1.3, rev: 0.25 });
+      /* «дум-тек» — дхол/табла: низкий дум и щелчок тек */
+      if (inBar === 3 || inBar === 11) K.tone({ t, freq: 105, to: 62, slide: 0.1, dur: 0.2, type: 'sine', v: 0.07, a: 0.004, rev: 0.05 });
+      if (isB && inBar === 7) K.shaker(t, 0.017);
+      if (isB && inBar === 15 && bar !== 7) K.noise({ t, dur: 0.04, v: 0.03, freq: 1100, q: 2.2, decay: 2, rev: 0.1 });
+
+      /* --- бас --- */
+      const bs = (isB ? BASS_B_AT : BASS_AT)[inBar];
+      if (bs) {
+        const f = bs[1] === 'r' ? b.root : bs[1] === 'o' ? b.oct : b.fifth;
+        K.bass(t, f, bs[2], bs[3], { type: 'sawtooth', lp: 680, lpTo: 280, q: 2.4 });
+      }
+      /* подход к следующему такту: хроматический подводящий тон на 16-й (A7 → G: F#2; A7 → D: C#2) */
+      if ((bar === 3 || bar === 7) && inBar === 15) K.bass(t, bar === 3 ? 'F#2' : 'C#2', 0.07, 0.075, { type: 'sawtooth', lp: 680, lpTo: 280, q: 2.4 });
+
+      /* --- аккордовые стабы (во 2-м цикле A — обращение: верхний голос на октаву выше) --- */
+      if (inBar === 0) {
+        const ch = cyc && !isB ? [b.stab[1], b.stab[2], K.up(b.stab[0], 1)] : b.stab;
+        K.stab(ch, t, 0.16, 0.028, { type: 'sawtooth', lp: 2400, lpTo: 800, q: 1.4, strum: 0.004 });
+      }
+      if (isB && inBar === 6 && bar === 6) K.stab(b.top, t, 0.09, 0.026, { type: 'sawtooth', lp: 2400, lpTo: 900, q: 1.4 });
+
+      /* --- арпеджио-плюки (во 2-м цикле — зеркально вниз для разнообразия) --- */
+      if (isB) {
+        if (inBar === 1 || inBar === 3 || inBar === 5 || inBar === 7) {
+          const k = cyc ? 3 - (inBar - 1) / 2 : ARP_SEQ[(inBar - 1) / 2];
+          K.tone({ t, freq: b.arp[k], dur: 0.16, type: 'triangle', v: 0.026, a: 0.005, lp: 3600, lpTo: 1500, q: 0.7, rev: 0.3 });
+        }
+      } else if (inBar === 1 || inBar === 9) {
+        const k = cyc ? (inBar === 1 ? 3 : 2) : (inBar === 1 ? 0 : 2);
+        K.tone({ t, freq: b.arp[k], dur: 0.16, type: 'triangle', v: 0.028, a: 0.005, lp: 3600, lpTo: 1500, q: 0.7, rev: 0.3 });
+      }
+
+      /* --- лид-хук: в B длинные ноты — K.lead (пила+треугольник, без вибрато: LFO раздувает пик), в A и короткие — один пила-тон --- */
+      const mel = MEL[bar];
+      for (let i = 0; i < mel.length; i++) {
+        const m = mel[i];
+        if (m[0] !== inBar) continue;
+        const f = K.noteHz(m[1]);
+        const lp = f > 900 ? 3200 : 2600;
+        if ((isB || cyc) && m[2] >= 0.2) K.lead(m[1], t, m[2], 0.048, { lp, lpTo: 1500, vib: false });
+        else if (m[3]) K.tone({ t, freq: m[3], to: f, slide: 0.06, dur: m[2], type: 'sawtooth', v: isB ? 0.052 : 0.046, a: 0.008, lp, lpTo: 1500, q: 1.2, rev: 0.25 });   // «мин» — подъезд/скольжение в ноту
+        else K.tone({ t, freq: m[1], dur: m[2], type: 'sawtooth', v: isB ? 0.052 : 0.046, a: 0.01, lp, lpTo: 1500, q: 1.2, rev: 0.25 });
+      }
+
+      /* --- колокольчики и монетный джингл --- */
+      const a = ACC[bar];
+      if (a.bellStep === inBar) K.bell(cyc && (bar === 0 || bar === 4) ? 'F#6' : a.bellNote, t, a.bellDur, a.bellV);
+      if (a.sparks) for (let i = 0; i < a.sparks.length; i++) {
+        const sp = a.sparks[i];
+        if (sp[0] === inBar) K.tone({ t, freq: sp[1], dur: 0.2, type: 'sine', v: sp[2], a: 0.003, rev: 0.55 });
+      }
+    }
+  };
+})();
+
+/* ===== crash.js ===== */
+/* HW GAMING — candidate track: crash (тема быстрых игр: Phoenix Crash, Dice Deluxe, Mines, Plinko, Tower)
+   Стиль: энергичный electro-house / synth-pop, C major, 124 bpm.
+   8-тактовая петля C G Am F | C G F G (такт 7 — G7sus4, разрешается в C на петле):
+   - барабаны: 4-on-the-floor кик, клэп на 2 и 4, open-хэты на оффбитах (в A легче), призрачный снейр-пикап;
+   - бас: пульсирующие 8-е с октавным «подскоком» (в A корень-корень-октава, в B октава на каждый оффбит),
+     на долях входит через 28 мс после кика; в тактах-взлётах — восходящий филл;
+   - гармония: синкопированные saw-стабы (в B add9-voicing), восходящее square-арпеджио (A — 8-е, B — 16-е в 6–7);
+   - мелодия: хук A (такты 0–3, saw) и хук B (такты 4–7, K.lead saw → square в такте 7), подлёты 16-ми в тактах 3 и 7;
+   - джинглы: колокольчики на входах секций и в паузах хука, крэш + низкий «бум» на входе секций;
+   - взлёты (границы 8 тактов, такты 3 и 7): райзер + дробь снейра с крещендо. */
+(function () {
+  const K = window.HWMusicKit;
+  const T = window.HWMusicTracks = window.HWMusicTracks || {};
+  const BPM = 124;
+  const STEP = 60 / BPM / 4;
+
+  // Аккорды: C, G, Am, F
+  const CH = [
+    { root: 'C2', oct: 'C3', stab: ['E4', 'G4', 'C5'], stabB: ['E4', 'G4', 'D5'], fill: ['E3', 'G3', 'C4'], bell: 'C6',
+      arp8: ['C5', 'E5', 'G5', 'C6', 'E6', 'G6', 'C7', 'G6'],
+      arp16: ['C5', 'E5', 'G5', 'C6', 'E6', 'G5', 'C6', 'E6', 'G6', 'C6', 'E6', 'G6', 'C7', 'E6', 'G6', 'C7'] },
+    { root: 'G2', oct: 'G3', stab: ['D4', 'G4', 'B4'], stabB: ['A4', 'B4', 'D5'], fill: ['B2', 'D3', 'G3'], bell: 'G6',
+      arp8: ['B4', 'D5', 'G5', 'B5', 'D6', 'G6', 'B6', 'G6'],
+      arp16: ['B4', 'D5', 'G5', 'B5', 'D6', 'G5', 'B5', 'D6', 'G6', 'B5', 'D6', 'G6', 'B6', 'D7', 'G6', 'D7'] },
+    { root: 'A2', oct: 'A3', stab: ['E4', 'A4', 'C5'], stabB: ['E4', 'A4', 'B4'], fill: ['C3', 'E3', 'A3'], bell: 'A6',
+      arp8: ['A4', 'C5', 'E5', 'A5', 'C6', 'E6', 'A6', 'E6'],
+      arp16: ['A4', 'C5', 'E5', 'A5', 'C6', 'E5', 'A5', 'C6', 'E6', 'A5', 'C6', 'E6', 'A6', 'C7', 'E6', 'C7'] },
+    { root: 'F2', oct: 'F3', stab: ['F4', 'A4', 'C5'], stabB: ['A4', 'C5', 'G5'], fill: ['A2', 'C3', 'F3'], bell: 'F6',
+      arp8: ['A4', 'C5', 'F5', 'A5', 'C6', 'F6', 'A6', 'F6'],
+      arp16: ['A4', 'C5', 'F5', 'A5', 'C6', 'F5', 'A5', 'C6', 'F6', 'A5', 'C6', 'F6', 'A6', 'C7', 'F6', 'C7'] }
+  ];
+  const SEQ = [0, 1, 2, 3, 0, 1, 3, 1]; // C G Am F | C G F G
+
+  // Хук A (такты 0–3): [шаг, нота, длительность в шагах]
+  const MEL_A = [
+    [[0, 'E5', 2], [2, 'G5', 1], [4, 'C6', 4], [8, 'B5', 1], [10, 'G5', 1], [12, 'E5', 2], [14, 'G5', 1]],
+    [[0, 'D5', 2], [2, 'G5', 1], [4, 'B5', 4], [8, 'A5', 1], [10, 'G5', 1], [12, 'D5', 2], [14, 'E5', 1]],
+    [[0, 'A5', 2], [2, 'C6', 1], [4, 'E6', 4], [8, 'D6', 1], [10, 'C6', 1], [12, 'A5', 2], [14, 'G5', 1]],
+    [[0, 'F5', 2], [2, 'A5', 1], [4, 'C6', 2], [6, 'A5', 1], [8, 'C6', 2], [12, 'G5', 2], [14, 'A5', 1], [15, 'B5', 1]]
+  ];
+  // Хук B (такты 4–7): ярче и выше
+  const MEL_B = [
+    [[0, 'C6', 2], [2, 'E6', 1], [4, 'D6', 2], [6, 'C6', 1], [8, 'G5', 2], [12, 'E6', 3]],
+    [[0, 'D6', 2], [2, 'B5', 1], [4, 'G5', 2], [6, 'B5', 1], [8, 'D6', 2], [12, 'G6', 2]],
+    [[0, 'E6', 2], [2, 'C6', 1], [4, 'A5', 2], [6, 'C6', 1], [8, 'E6', 2], [12, 'D6', 1]],
+    [[0, 'F5', 1], [2, 'A5', 1], [4, 'C6', 2], [8, 'F6', 2], [12, 'C6', 1], [13, 'D6', 1], [14, 'E6', 1], [15, 'G6', 1]]
+  ];
+  const BASS_PAT = [0, 0, 1, 0, 0, 1, 0, 1];   // 8-е: корень/октава — «качающий» электро-бас (A)
+  const BASS_PAT_B = [0, 1, 0, 1, 0, 1, 0, 1]; // в секции B октава на каждый оффбит — больше «прыжка»
+  const ROLL_V = { 10: 0.024, 12: 0.03, 13: 0.034, 14: 0.038, 15: 0.044 }; // дробь снейра на взлёте
+
+  // Короткий аккордовый стаб одним осциллятором на ноту (плотный, но без «каши»)
+  function stab(notes, t, dur, v, bright) {
+    for (let i = 0; i < notes.length; i++) {
+      K.tone({ t: t + i * 0.004, freq: notes[i], dur, type: 'sawtooth', v: v * (i === 0 ? 1 : 0.9), a: 0.004, lp: bright ? 3200 : 2500, lpTo: bright ? 1300 : 900, q: bright ? 2 : 1.6, rev: 0.3 });
+    }
+  }
+
+  T.crash = {
+    bpm: BPM, spb: 16, len: 16,
+    play(s, t, barIdx) {
+      const inBar = s % 16;
+      const cyc = ((barIdx % 8) + 8) % 8;
+      const ci = SEQ[cyc];
+      const b = CH[ci];
+      const secB = cyc >= 4;
+      const lift = cyc === 3 || cyc === 7;
+
+      // --- барабаны: 4-on-the-floor ---
+      if (inBar % 4 === 0) K.kick(t, inBar === 0 ? 0.122 : 0.112); // доля 1 чуть сильнее
+      if (inBar === 4 || inBar === 12) K.clap(t, inBar === 12 ? 0.054 : 0.048);
+      // хэты: A — легче (open на 2-й и 4-й оффбит, closed на 1-й и 3-й), B — все четыре оффбита open
+      if (secB) {
+        if (inBar % 4 === 2 && !(lift && inBar === 14)) K.hat(t, inBar === 14 ? 0.021 : 0.018, true);
+      } else if ((inBar === 6 || inBar === 14) && !(lift && inBar === 14)) {
+        K.hat(t, 0.02, true);
+      } else if (inBar === 2 || inBar === 10) {
+        K.hat(t, 0.016, false);
+      }
+
+      // --- бас: пульсирующие 8-е с октавным «подскоком»; на долях — лёгкий «памп» после кика ---
+      if (lift && inBar >= 13) {
+        // восходящий бас-филл в конце взлёта: шаги 13, 14, 15
+        K.tone({ t, freq: b.fill[inBar - 13], dur: 0.1, type: 'sawtooth', v: 0.08, a: 0.004, lp: 700, lpTo: 240, q: 2.6, rev: 0 });
+      } else if (inBar % 2 === 0) {
+        const upOct = (secB ? BASS_PAT_B : BASS_PAT)[(inBar / 2) % 8];
+        const note = upOct ? b.oct : b.root;
+        const onBeat = inBar % 4 === 0;
+        const tb = t + (onBeat ? 0.028 : 0); // бас входит чуть после кика — низ не «слипается»
+        if (upOct) {
+          // октавный «подскок» — один яркий пила-осц (саб не нужен)
+          K.tone({ t: tb, freq: note, dur: 0.1, type: 'sawtooth', v: inBar === 6 || inBar === 14 ? 0.09 : 0.08, a: 0.004, lp: 640, lpTo: 220, q: 2.6, rev: 0 });
+        } else {
+          K.bass(tb, note, onBeat ? 0.2 : 0.24, 0.085, { type: 'sawtooth', lp: 560, lpTo: 190, q: 2.4 });
+        }
+      }
+
+      // --- аккордовые стабы ---
+      if (!secB) {
+        if (inBar === 14) stab(b.stab, t, 0.14, 0.04, false);
+      } else {
+        // синкопа «гуляет»: чётные такты — на 1-ю и 3-ю оффбит, нечётные — на 2-ю и 4-ю
+        const h0 = cyc % 2 === 0 ? 2 : 6;
+        const h1 = cyc % 2 === 0 ? 10 : 14;
+        // такт 7 (G) держит G7sus4 — мелодия F–A–C–F поверх баса G, напряжение разрешается в C на петле
+        const vb = cyc === 7 ? ['D4', 'G4', 'C5'] : b.stabB;
+        if (inBar === h0) stab(vb, t, 0.12, 0.038, true);
+        if (inBar === h1) stab(vb, t, 0.12, 0.038, true);
+      }
+
+      // --- арпеджио (квадратная волна, восходящее): A — 8-е, B — 8-е в 4–5, 16-е в 6–7 ---
+      if (!secB) {
+        if (inBar % 4 === 2) {
+          const k = (inBar - 2) / 4;
+          const n = b.arp8[(k + (lift ? 2 : 0) + (cyc === 1 ? 1 : 0)) % 8];
+          K.tone({ t, freq: n, dur: 0.12, type: 'square', v: k === 0 ? 0.024 : 0.02, a: 0.004, lp: 2600 + cyc * 200, lpTo: 1400, q: 1.4, rev: 0.28 });
+        }
+      } else if (cyc === 4 || cyc === 5) {
+        if (inBar % 4 === 2) {
+          const k = (inBar - 2) / 4;
+          const n = b.arp8[(k + (cyc === 4 ? 4 : 3)) % 8]; // на «дропе» (такт 4) арпеджио выше — ярче вход
+          K.tone({ t, freq: n, dur: 0.12, type: 'square', v: k === 0 ? 0.024 : 0.02, a: 0.004, lp: 3000, lpTo: 1500, q: 1.4, rev: 0.28 });
+        }
+      } else if (inBar % 4 !== 0) {
+        K.tone({ t, freq: b.arp16[inBar], dur: 0.1, type: 'square', v: inBar % 4 === 1 ? 0.022 : 0.018, a: 0.004, lp: 3400, lpTo: 1700, q: 1.4, rev: 0.28 });
+      }
+
+      // --- лид-хук ---
+      const mel = secB ? MEL_B[cyc - 4] : MEL_A[cyc];
+      for (let i = 0; i < mel.length; i++) {
+        const [st, note, ds] = mel[i];
+        if (st === inBar) {
+          const dur = ds * STEP * 0.92;
+          if (secB && (ds >= 2 || cyc <= 5)) K.lead(note, t, dur, 0.044, { type: cyc === 7 ? 'square' : 'sawtooth', lp: cyc === 7 ? 3000 : 3600, lpTo: 1900, q: 1.5, vib: false, rev: 0.3 });
+          else if (!secB && ds >= 4) K.lead(note, t, dur, 0.048, { type: 'sawtooth', lp: 3400, lpTo: 1800, q: 1.5, vib: false, rev: 0.3 });
+          else K.tone({ t, freq: note, dur, type: secB && cyc === 7 ? 'square' : 'sawtooth', v: secB ? 0.046 : 0.055, a: 0.008, lp: 3200, lpTo: 1700, q: 1.5, rev: 0.3, detune: 5 });
+        }
+      }
+
+      // --- джинглы и взлёты ---
+      if (inBar === 0 && (cyc === 0 || cyc === 4)) {
+        K.noise({ t, dur: 0.45, v: 0.028, type: 'highpass', freq: 5200, decay: 2.4, rev: 0.2 });
+        K.tone({ t, freq: 92, to: 44, slide: 0.24, dur: 0.42, type: 'sine', v: 0.09, a: 0.004, rev: 0 }); // «бум» на входе секции
+      }
+      if (secB && inBar === 0 && (cyc === 4 || cyc === 6 || cyc === 7)) K.bell(b.bell, t, 1.1, 0.02);
+      if (!secB && inBar === 0 && cyc === 0) K.bell('G5', t, 0.9, 0.018);
+      if (cyc === 2 && inBar === 0) K.bell('A5', t, 0.9, 0.018); // джингл на старте Am — подхватывает первую ноту хука
+      // колокольчики-«ответы» в паузах хука
+      if (cyc === 1 && inBar === 12) K.bell('D6', t, 0.7, 0.016);
+      if (cyc === 5 && inBar === 12) K.bell('G6', t, 0.7, 0.016);
+      if (lift && inBar === 8) K.riser(t, 0.92, 0.03);
+      // дробь снейра на взлёте: 8-е → 16-е с крещендо
+      if (lift) {
+        const rv = ROLL_V[inBar];
+        if (rv) K.snare(t, rv);
+      }
+      // «призрачный» снейр-пикап в конце тактов на G (1 и 5) — подталкивает грув
+      if ((cyc === 1 || cyc === 5) && inBar === 15) K.snare(t, 0.024);
+    }
+  };
+})();
+
+/* ===== tables.js ===== */
+/* HW GAMING — tables candidates (agent tables-theme).
+   blackjack — Vegas swing / jazz-funk lounge, C major (Dm7|G7|Cmaj7|Am7 ×2, A7 turnaround), 112 bpm, spb 16:
+     walking bass + swung pickup, Rhodes shell comping (Charleston → answer on "and" of 3), ride/open hat, brush/clap,
+     snare fills, saw lead hook with glockenspiel doubling, glock "ting" on phrase starts + turnaround run.
+   roulette — Paris cabaret waltz / electro-swing, 3/4, C major (C|F|G7|C|Am|Dm|G7|C), 138 bpm, spb 12:
+     pizzicato bass (root on 1, fifth on 3, leading-tone pickup), musette accordion "pah-pah" stabs, accordion-style lead,
+     swung hats + shaker, brush/clap on 2 & 3, kick on 1 (and soft on 3 in the 2nd phrase), glock on downbeats + arpeggio answers. */
+(function () {
+  const K = window.HWMusicKit;
+  const T = window.HWMusicTracks = window.HWMusicTracks || {};
+
+  /* ============ BLACKJACK — Vegas swing / jazz-funk lounge, C major, 112 bpm ============ */
+  (function () {
+    const BPM = 112;
+    const beat = 60 / BPM, stepDur = beat / 4, sw = stepDur * 0.65;
+    // 8-bar form: Dm7 | G7 | Cmaj7 | Am7 | Dm7 | G7 | Cmaj7 | A7
+    const bars = [
+      { ch: ['F3', 'C4', 'E4'], walk: ['D2', 'F2', 'A2', 'C3'], bell: 'D6' },   // Dm7 (3-7-9)
+      { ch: ['B3', 'F4', 'A4'], walk: ['G2', 'B2', 'D3', 'F3'], bell: null },   // G7  (3-7-9)
+      { ch: ['E3', 'B3', 'D4'], walk: ['C3', 'E3', 'G3', 'E3'], bell: 'C6' },   // Cmaj7 (3-7-9)
+      { ch: ['G3', 'C4', 'E4'], walk: ['A2', 'C3', 'E3', 'C#3'], bell: null },  // Am7 (7-3-5)
+      { ch: ['F3', 'C4', 'E4'], walk: ['D2', 'F2', 'A2', 'D3'], bell: 'D6' },   // Dm7
+      { ch: ['B3', 'F4', 'A4'], walk: ['G2', 'B2', 'D3', 'F3'], bell: null },   // G7
+      { ch: ['E3', 'B3', 'D4'], walk: ['C3', 'E3', 'G3', 'B3'], bell: 'C6' },   // Cmaj7
+      { ch: ['G3', 'C#4', 'E4'], walk: ['A2', 'C#3', 'E3', 'G3'], bell: null }  // A7
+    ];
+    // Hook in 8th slots: even = on the beat, odd = swung off-beat. [slot, note, dur]
+    const mel = [
+      [[0, 'A4', 0.22], [1, 'D5', 0.16], [2, 'F5', 0.32], [4, 'E5', 0.16], [5, 'D5', 0.16], [6, 'C5', 0.3]],
+      [[0, 'B4', 0.22], [1, 'D5', 0.16], [2, 'G5', 0.32], [4, 'F5', 0.16], [5, 'D5', 0.16], [6, 'B4', 0.3]],
+      [[0, 'C5', 0.22], [1, 'E5', 0.16], [2, 'G5', 0.32], [4, 'A5', 0.16], [5, 'G5', 0.16], [6, 'E5', 0.3]],
+      [[0, 'A4', 0.22], [1, 'C5', 0.16], [2, 'E5', 0.32], [4, 'D5', 0.16], [5, 'C5', 0.16], [6, 'A4', 0.3]],
+      [[0, 'D5', 0.22], [1, 'F5', 0.16], [2, 'A5', 0.32], [4, 'G5', 0.16], [5, 'F5', 0.16], [6, 'E5', 0.3]],
+      [[0, 'B4', 0.22], [1, 'D5', 0.16], [2, 'G5', 0.32], [4, 'A5', 0.16], [5, 'G5', 0.16], [6, 'F5', 0.3]],
+      [[0, 'E5', 0.22], [1, 'G5', 0.16], [2, 'C6', 0.32], [4, 'G5', 0.16], [5, 'E5', 0.16], [6, 'C5', 0.3]],
+      [[0, 'C#5', 0.22], [1, 'E5', 0.16], [2, 'G5', 0.32], [4, 'E5', 0.16], [5, 'C#5', 0.16], [6, 'E5', 0.34]]
+    ];
+    const GLOCK = [2, 4]; // slots doubled by the glockenspiel
+    // slot k -> beat (k >> 1), odd slots fall on the swung off-beat (2/3 of the beat)
+    const slotTime = (slot, t) => t + (slot >> 1) * 4 * stepDur + (slot % 2 ? sw : 0);
+    function shimmerHz(note) { let f = K.noteHz(note); while (f < 2000) f *= 2; return f; }
+
+    T.blackjack = {
+      bpm: BPM, spb: 16, len: 16,
+      play(s, t, barIdx) {
+        const bi = barIdx % 8, b = bars[bi], nxt = bars[(bi + 1) % 8], inBar = s % 16;
+        const barT = t - inBar * stepDur;
+
+        // --- Walking bass: 4 quarter notes (legato) + swung pickup to the next chord every bar
+        if (inBar % 4 === 0) {
+          const q = inBar / 4;
+          K.bass(t, b.walk[q], q === 0 || q === 2 ? 0.5 : 0.44, q === 0 ? 0.08 : 0.07, { lp: 520, lpTo: 190, q: 2.2 });
+        }
+        if (inBar === 14) K.bass(t + sw, nxt.walk[0], 0.1, 0.05, { lp: 480, lpTo: 200, q: 2.2 });
+
+        // --- Rhodes comping: Charleston (beat 1 full shell + swung "and" of 2); 2nd phrase answers on "and" of 3
+        if (inBar === 0) b.ch.forEach((n, i) => K.keys(n, t + i * 0.012, 0.5, i === 0 ? 0.036 : 0.03, { lp: 2400 }));
+        if (bi < 4) {
+          if (inBar === 6) b.ch.slice(1).forEach((n, i) => K.keys(K.up(n, 1), t + sw + i * 0.01, 0.3, 0.026, { lp: 2600 }));
+        } else if (inBar === 10) {
+          const ans = bi % 2 ? [K.up(b.ch[0], 1), K.up(b.ch[2], 1)] : [K.up(b.ch[0], 1), K.up(b.ch[1], 1), K.up(b.ch[2], 1)];
+          ans.forEach((n, i) => K.keys(n, t + sw + i * 0.01, 0.26, 0.024, { lp: 2600 }));
+        }
+        if (inBar === 14 && bi % 2 === 0) K.keys(K.up(b.ch[2], 1), t + sw, 0.1, 0.026, { lp: 2600 });
+
+        // --- Ride cymbal: "ding, ding-a-ding", open hat at the end of bars 2 and 6
+        if (inBar === 0 || inBar === 4 || inBar === 8 || inBar === 12) K.hat(t, inBar === 4 || inBar === 12 ? 0.016 : 0.018);
+        else if (inBar === 6) K.hat(t + sw, 0.011);
+        else if (inBar === 14) {
+          const open = bi === 1 || bi === 5;
+          K.hat(t + sw, open ? 0.014 : 0.011, open);
+        }
+
+        // --- Feather kick, brush on 2, clap on 4 + snare fills before the turnarounds (bars 4 and 8)
+        if (inBar === 0) K.kick(t, 0.09);
+        if (inBar === 8) K.kick(t, 0.06);
+        if (inBar === 6 && bi >= 6) K.kick(t + sw, 0.05);
+        if (inBar === 4) K.noise({ t, dur: 0.09, v: 0.03, freq: 1400, q: 0.8, decay: 1.5, rev: 0.15 });
+        if (inBar === 12) K.clap(t, 0.03);
+        if (inBar === 12 && bi === 7) K.snare(t, 0.03);
+        if (inBar === 14 && (bi === 3 || bi === 7)) K.snare(t + sw, 0.035);
+        if (inBar === 10 && (bi === 2 || bi === 3 || bi === 6 || bi === 7)) K.noise({ t, dur: 0.03, v: 0.018, freq: 2400, q: 2.2, decay: 2, rev: 0.1 });
+
+        // --- Lead hook (saw + triangle body on long notes) + glockenspiel doubling; 2nd phrase lifted
+        const m = mel[bi];
+        const lift = bi >= 4 ? 0.004 : 0;
+        for (let i = 0; i < m.length; i++) {
+          const [slot, note, dur] = m[i];
+          const st = Math.round(slot / 2 * 4);
+          if (st !== inBar) continue;
+          const tt = slotTime(slot, barT);
+          const lv = (slot === 0 ? 0.046 : (slot === 2 ? 0.042 : 0.036)) + lift;
+          K.tone({ t: tt, freq: note, dur, type: 'sawtooth', v: lv, a: 0.012, lp: 1700, lpTo: 1000, q: 1.1, rev: 0.25 });
+          if (dur >= 0.3) K.tone({ t: tt, freq: note, dur: dur * 0.9, type: 'triangle', v: lv * 0.55, a: 0.014, lp: 1600, lpTo: 900, q: 0.8, rev: 0.2 });
+          if (GLOCK.indexOf(slot) >= 0) K.tone({ t: tt, freq: shimmerHz(note), dur: 0.26, type: 'sine', v: 0.016, a: 0.004, rev: 0.4 });
+        }
+
+        // --- Downbeat glock "ting" on phrase starts
+        if (inBar === 0 && b.bell) K.bell(b.bell, t, 0.8, 0.02);
+
+        // --- Turnaround glock run into the loop restart (end of bar 8, A7: A6-C#7-E7)
+        if (bi === 7 && inBar === 12) {
+          K.tone({ t, freq: 'A6', dur: 0.14, type: 'sine', v: 0.016, a: 0.003, rev: 0.45 });
+          K.tone({ t: t + stepDur, freq: 'C#7', dur: 0.14, type: 'sine', v: 0.016, a: 0.003, rev: 0.45 });
+          K.tone({ t: t + 2 * stepDur, freq: 'E7', dur: 0.2, type: 'sine', v: 0.018, a: 0.003, rev: 0.45 });
+        }
+      }
+    };
+  })();
+
+  /* ============ ROULETTE — Paris cabaret waltz / electro-swing, 3/4, C major, 138 bpm ============ */
+  (function () {
+    const BPM = 138;
+    const beat = 60 / BPM, stepDur = beat / 4, sw = stepDur * 0.6;
+    // 8 bars: C | F | G7 | C | Am | Dm | G7 | C
+    const bars = [
+      { ch: ['E4', 'G4', 'C5'], root: 'C3', fifth: 'G2', bell: 'C6' },   // C
+      { ch: ['F4', 'A4', 'C5'], root: 'F2', fifth: 'C3', bell: 'A5' },   // F
+      { ch: ['F4', 'B4', 'D5'], root: 'G2', fifth: 'D3', bell: 'B5' },   // G7 (7-3-5)
+      { ch: ['E4', 'G4', 'C5'], root: 'C3', fifth: 'G2', bell: 'C6' },   // C
+      { ch: ['E4', 'A4', 'C5'], root: 'A2', fifth: 'E2', bell: 'A5' },   // Am
+      { ch: ['F4', 'A4', 'D5'], root: 'D3', fifth: 'A2', bell: 'D6' },   // Dm
+      { ch: ['F4', 'B4', 'D5'], root: 'G2', fifth: 'D3', bell: 'B5' },   // G7
+      { ch: ['E4', 'G4', 'C5'], root: 'C3', fifth: 'G2', bell: 'C6' }    // C
+    ];
+    // Melody in 8th slots (6 per bar): [slot, note, dur]
+    const mel = [
+      [[0, 'E5', 0.26], [2, 'G5', 0.2], [3, 'E5', 0.2], [4, 'C5', 0.2], [5, 'D5', 0.2]],
+      [[0, 'F5', 0.26], [2, 'A5', 0.2], [3, 'F5', 0.2], [4, 'D5', 0.2], [5, 'E5', 0.2]],
+      [[0, 'D5', 0.2], [1, 'G5', 0.18], [2, 'F5', 0.22], [3, 'D5', 0.18], [4, 'B4', 0.18], [5, 'D5', 0.2]],
+      [[0, 'E5', 0.24], [1, 'G5', 0.18], [2, 'C6', 0.3], [4, 'G5', 0.2], [5, 'E5', 0.2]],
+      [[0, 'C5', 0.26], [2, 'E5', 0.2], [3, 'A5', 0.24], [4, 'G5', 0.2], [5, 'E5', 0.2]],
+      [[0, 'D5', 0.26], [2, 'F5', 0.2], [3, 'A5', 0.24], [4, 'F5', 0.2], [5, 'D5', 0.2]],
+      [[0, 'G5', 0.2], [1, 'F5', 0.18], [2, 'D5', 0.22], [3, 'B4', 0.18], [4, 'D5', 0.2], [5, 'F5', 0.2]],
+      [[0, 'E5', 0.24], [1, 'C5', 0.18], [2, 'G4', 0.24], [3, 'C5', 0.2], [4, 'C6', 0.36]]
+    ];
+    const slotTime = (slot, t) => t + (slot >> 1) * 4 * stepDur + (slot % 2 ? sw : 0);
+
+    // Accordion stab: layers per note (2 = musette: two detuned saws, 1 = light single saw)
+    function accordion(notes, t, dur, v, layers) {
+      for (let i = 0; i < notes.length; i++) {
+        const tt = t + i * 0.006, l = Array.isArray(layers) ? layers[i] : layers;
+        if (l === 2) {
+          K.tone({ t: tt, freq: notes[i], dur, type: 'sawtooth', v, a: 0.012, lp: 1650, lpTo: 900, q: 1.1, detune: -6, rev: 0.2 });
+          K.tone({ t: tt, freq: notes[i], dur, type: 'sawtooth', v: v * 0.8, a: 0.012, lp: 1550, lpTo: 900, q: 1.1, detune: 7, rev: 0.2 });
+        } else {
+          K.tone({ t: tt, freq: notes[i], dur, type: 'sawtooth', v, a: 0.012, lp: 1500, lpTo: 850, q: 1.1, detune: 4, rev: 0.2 });
+        }
+      }
+    }
+
+    T.roulette = {
+      bpm: BPM, spb: 12, len: 12,
+      play(s, t, barIdx) {
+        const bi = barIdx % 8, b = bars[bi], nxt = bars[(bi + 1) % 8], inBar = s % 12;
+        const barT = t - inBar * stepDur;
+
+        // --- Pizzicato bass: beat 1 (root) + beat 3 (fifth) + swung leading-tone pickup (first phrase)
+        if (inBar === 0) K.bass(t, b.root, 0.36, 0.09, { lp: 560, lpTo: 220, q: 2.4 });
+        if (inBar === 8) K.bass(t, b.fifth, 0.3, 0.065, { lp: 520, lpTo: 220, q: 2.4 });
+        if (inBar === 10 && bi < 4) K.bass(t + sw, K.noteHz(nxt.root) * 0.944, 0.12, 0.045, { lp: 500, lpTo: 240, q: 2.4 });
+
+        // --- Accordion "pah-pah": musette stab (3 notes, root light) on beat 2, light top two on beat 3
+        if (inBar === 4) accordion(b.ch, t, 0.2, 0.026, [2, 2, 1]);
+        if (inBar === 8) accordion(b.ch.slice(1), t, 0.13, 0.02, 1);
+
+        // --- Percussion: kick on 1 (+ soft kick on 3 in the 2nd phrase), brush on 2 & 3, swung hats + swung shaker on "and" of 2
+        if (inBar === 0) K.kick(t, 0.09);
+        if (inBar === 8 && bi >= 4) K.kick(t, 0.05);
+        if (inBar === 4) K.noise({ t, dur: 0.07, v: 0.024, freq: 1600, q: 0.8, decay: 1.6, rev: 0.15 });
+        if (inBar === 8) {
+          if (bi === 3 || bi === 7) K.clap(t, 0.024);
+          else K.noise({ t, dur: 0.07, v: 0.024, freq: 1600, q: 0.8, decay: 1.6, rev: 0.15 });
+        }
+        if (inBar % 2 === 0) K.hat(inBar % 4 === 2 ? t + sw : t, inBar % 4 === 0 ? 0.015 : 0.01);
+        if (inBar === 6) K.shaker(t + sw, 0.02);
+
+        // --- Lead (accordion / clarinet), single saw with a short scoop; 2nd phrase lifted
+        const m = mel[bi];
+        const lift = bi >= 4 ? 0.004 : 0;
+        for (let i = 0; i < m.length; i++) {
+          const [slot, note, dur] = m[i];
+          const st = Math.round(slot / 2 * 4);
+          if (st !== inBar) continue;
+          const f = K.noteHz(note);
+          K.tone({ t: slotTime(slot, barT), freq: f * 0.985, to: f, slide: 0.06, dur, type: 'sawtooth', v: (slot === 0 ? 0.044 : 0.036) + lift, a: 0.018, lp: 2100, lpTo: 1300, q: 1.0, rev: 0.28 });
+        }
+
+        // --- Glock "ting" on every downbeat + short glock arpeggio answering the phrase (bars 4 and 8)
+        if (inBar === 0) K.bell(b.bell, t, 0.6, 0.02);
+        if (inBar === 8 && bi === 3) {
+          K.tone({ t, freq: 'G6', dur: 0.16, type: 'sine', v: 0.018, a: 0.003, rev: 0.45 });
+          K.tone({ t: t + stepDur, freq: 'C7', dur: 0.16, type: 'sine', v: 0.016, a: 0.003, rev: 0.45 });
+          K.tone({ t: t + 2 * stepDur, freq: 'E7', dur: 0.22, type: 'sine', v: 0.018, a: 0.003, rev: 0.45 });
+        }
+        if (inBar === 8 && bi === 7) {
+          K.tone({ t, freq: 'C7', dur: 0.16, type: 'sine', v: 0.018, a: 0.003, rev: 0.45 });
+          K.tone({ t: t + stepDur, freq: 'E7', dur: 0.16, type: 'sine', v: 0.016, a: 0.003, rev: 0.45 });
+          K.tone({ t: t + 2 * stepDur, freq: 'G7', dur: 0.24, type: 'sine', v: 0.016, a: 0.003, rev: 0.45 });
+        }
+      }
+    };
+  })();
 })();
 
 </script>
